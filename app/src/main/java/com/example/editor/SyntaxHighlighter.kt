@@ -348,9 +348,8 @@ object SyntaxHighlighter {
       when (val ch = text[i]) {
         '(', '[', '{' -> {
           val color = colors[depth % colors.size]
-          val bg = if (i in activeBracketOffsets) tokens.bgSelection else Color.Unspecified
           builder.addStyle(
-            SpanStyle(color = color, background = bg, fontWeight = if (i in activeBracketOffsets) FontWeight.Bold else null),
+            SpanStyle(color = color, fontWeight = if (i in activeBracketOffsets) FontWeight.Bold else null),
             i,
             i + 1,
           )
@@ -359,9 +358,8 @@ object SyntaxHighlighter {
         ')', ']', '}' -> {
           if (depth > 0) depth--
           val color = colors[depth % colors.size]
-          val bg = if (i in activeBracketOffsets) tokens.bgSelection else Color.Unspecified
           builder.addStyle(
-            SpanStyle(color = color, background = bg, fontWeight = if (i in activeBracketOffsets) FontWeight.Bold else null),
+            SpanStyle(color = color, fontWeight = if (i in activeBracketOffsets) FontWeight.Bold else null),
             i,
             i + 1,
           )

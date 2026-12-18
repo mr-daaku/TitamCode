@@ -2,11 +2,9 @@ package com.example.workbench
 
 import android.app.Application
 import android.net.Uri
-import android.webkit.ConsoleMessage
-import android.webkit.WebChromeClient
-import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.editor.DiagnosticItem
 import com.example.editor.DiagnosticSeverity
 import com.example.editor.DiagnosticsAnalyzer
@@ -16,12 +14,16 @@ import com.example.fs.CodeLanguage
 import com.example.fs.EditorTab
 import com.example.fs.FsNode
 import com.example.fs.WorkspaceRepository
+import com.example.run.NodeRunner
+import com.example.run.RunnerEvent
+import com.example.settings.RunMode
 import com.example.settings.SettingsRepository
 import com.example.settings.TerminalBackendType
 import com.example.settings.TitanSettings
 import com.example.terminal.LocalShellBackend
 import com.example.terminal.PtyWebSocketBackend
 import com.example.terminal.TerminalBackend
+import com.example.terminal.TerminalConnectionState
 import com.example.terminal.TerminalSession
 import com.example.terminal.TermuxBridgeBackend
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +37,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -68,7 +69,7 @@ data class SearchFileResult(
 
 data class ScmFileChange(
   val path: String,
-  val status: String, // "M" or "A"
+  val status: String,
   val oldContent: String,
   val newContent: String,
 )
@@ -84,6 +85,7 @@ data class OutputLogEntry(
   val timestamp: String,
   val level: String,
   val message: String,
+  val stack: String? = null,
 )
 
 data class WorkbenchUiState(
@@ -109,6 +111,10 @@ data class WorkbenchUiState(
   val scrollToLineRequest: Pair<Int, Long>? = null,
   val diagnostics: List<DiagnosticItem> = emptyList(),
   val outputLogs: List<OutputLogEntry> = emptyList(),
+  val outputAutoScroll: Boolean = true,
+  val isRunningScript: Boolean = false,
+  val pendingStdinPrompt: Pair<String, String>? = null, // requestId to prompt
+  val lastExitCode: Int? = null,
   val searchResults: List<SearchFileResult> = emptyList(),
   val scmChanges: List<ScmFileChange> = emptyList(),
   val stagedPaths: Set<String> = emptySet(),
@@ -117,6 +123,7 @@ data class WorkbenchUiState(
   val terminalSessions: List<TerminalSession> = emptyList(),
   val activeTerminalId: String? = null,
   val terminalSplit: Boolean = false,
+  val missingCommandHint: String? = null,
   val htmlPreviewVisible: Boolean = false,
   val htmlPreviewTitle: String = "Preview",
   val htmlPreviewContent: String = "",
@@ -136,6 +143,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   val workspaceRepo = WorkspaceRepository(application)
   private val settingsRepo = SettingsRepository(application)
+  private val nodeRunner = NodeRunner(application)
 
   val settings: StateFlow<TitanSettings> = settingsRepo.settingsFlow
     .stateIn(viewModelScope, SharingStarted.Eagerly, TitanSettings())
@@ -146,6 +154,8 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   private var autoSaveJob: Job? = null
   private var toastJob: Job? = null
   private var terminalCounter = 1
+  private var terminalRunnerSessionId: String? = null
+  private var terminalPendingStdinId: String? = null
 
   init {
     viewModelScope.launch {
@@ -154,7 +164,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
       refreshWorkspaceTree()
       openFile("src/app.js", closeDrawer = false)
       createTerminalSession(initialSettings)
-      appendOutput("INFO", "TitanCode v${com.example.BuildConfig.TITAN_VERSION} workspace ready")
+      appendOutput("INFO", "TitanCode v${BuildConfig.TITAN_VERSION} workspace ready")
     }
   }
 
@@ -200,25 +210,26 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun openFile(path: String, targetLine: Int? = null, closeDrawer: Boolean = true) {
     viewModelScope.launch {
-      val existing = _uiState.value.tabs.firstOrNull { it.path == path }
+      val cleanPath = path.trimStart('/')
+      val existing = _uiState.value.tabs.firstOrNull { it.path == cleanPath }
       if (existing != null) {
         val offset = targetLine?.let { lineToOffset(existing.content, it) } ?: existing.cursorIndex
         _uiState.update { state ->
           state.copy(
-            activeTabPath = path,
+            activeTabPath = cleanPath,
             drawerOpen = if (closeDrawer) false else state.drawerOpen,
-            tabs = state.tabs.map { if (it.path == path && targetLine != null) it.copy(cursorIndex = offset, selectionEnd = offset) else it },
+            tabs = state.tabs.map { if (it.path == cleanPath && targetLine != null) it.copy(cursorIndex = offset, selectionEnd = offset) else it },
             scrollToLineRequest = targetLine?.let { it to System.nanoTime() },
           )
         }
         return@launch
       }
 
-      val content = workspaceRepo.readFile(path)
-      val name = path.substringAfterLast('/')
+      val content = workspaceRepo.readFile(cleanPath)
+      val name = cleanPath.substringAfterLast('/')
       val offset = targetLine?.let { lineToOffset(content, it) } ?: 0
       val newTab = EditorTab(
-        path = path,
+        path = cleanPath,
         name = name,
         content = content,
         savedContent = content,
@@ -228,7 +239,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
       _uiState.update { state ->
         state.copy(
           tabs = state.tabs + newTab,
-          activeTabPath = path,
+          activeTabPath = cleanPath,
           drawerOpen = if (closeDrawer) false else state.drawerOpen,
           scrollToLineRequest = targetLine?.let { it to System.nanoTime() },
         )
@@ -718,14 +729,34 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  // Run & Debug (HTML Preview + JS Sandbox Runner)
+  // Run & Debug (Auto Priority: Remote PTY Node vs In-app NodeRunner)
   fun runActiveOrProject() {
     val active = _uiState.value.activeTab
+    val currentSettings = settings.value
     when {
       active != null && active.language == CodeLanguage.HTML -> runHtmlPreview(active.path)
-      active != null && (active.language == CodeLanguage.JAVASCRIPT || active.language == CodeLanguage.TYPESCRIPT) -> runJsSandbox(active.path, active.content)
+      active != null && (active.language == CodeLanguage.JAVASCRIPT || active.language == CodeLanguage.TYPESCRIPT) -> {
+        val connectedPty = _uiState.value.terminalSessions.firstOrNull {
+          it.backend is PtyWebSocketBackend && it.backend.status.value == TerminalConnectionState.CONNECTED
+        }
+        val shouldUseTerminal = when (currentSettings.runMode) {
+          RunMode.TERMINAL -> true
+          RunMode.IN_APP -> false
+          RunMode.AUTO -> connectedPty != null
+        }
+        if (shouldUseTerminal && connectedPty != null) {
+          viewModelScope.launch {
+            if (active.isDirty) workspaceRepo.writeFile(active.path, active.content)
+            openBottomPanel(BottomPanelTab.TERMINAL)
+            selectTerminalSession(connectedPty.id)
+            connectedPty.backend.write("node ${active.path}\r")
+          }
+        } else {
+          runJsSandbox(active.path, active.content)
+        }
+      }
       _uiState.value.nodes.any { it.path == "index.html" } -> runHtmlPreview("index.html")
-      else -> showToast("Open an HTML or JS file to run")
+      else -> showToast("Open an HTML or JS/MJS file to run")
     }
   }
 
@@ -737,7 +768,6 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         showToast("HTML file is empty")
         return@launch
       }
-      // Save open tabs to disk so linked local CSS/JS resolve cleanly via baseUrl
       _uiState.value.tabs.filter { it.isDirty }.forEach { tab ->
         workspaceRepo.writeFile(tab.path, tab.content)
       }
@@ -757,45 +787,147 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(htmlPreviewVisible = false) }
   }
 
-  fun runJsSandbox(filePath: String, code: String) {
-    openBottomPanel(BottomPanelTab.OUTPUT)
-    appendOutput("RUN", "Executing $filePath in JS sandbox...")
-    viewModelScope.launch(Dispatchers.Main) {
-      val webView = WebView(getApplication())
-      webView.settings.javaScriptEnabled = true
-      webView.webChromeClient = object : WebChromeClient() {
-        override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-          val level = consoleMessage.messageLevel().name
-          appendOutput("JS:$level", consoleMessage.message())
-          return true
+  fun runJsSandbox(
+    filePath: String,
+    code: String,
+    argv: List<String> = emptyList(),
+    targetTerminalSessionId: String? = null,
+  ) {
+    viewModelScope.launch(Dispatchers.IO) {
+      // Snapshot virtual FS for synchronous fs.* access inside Worker
+      val openTabs = _uiState.value.tabs.associateBy { it.path }
+      val vfsMap = mutableMapOf<String, String>()
+      for (node in _uiState.value.nodes.filter { !it.isDirectory }.take(120)) {
+        if (node.sizeBytes <= 512 * 1024L) {
+          vfsMap[node.path] = openTabs[node.path]?.content ?: workspaceRepo.readFile(node.path)
         }
       }
-      val wrapped = """
-        (function() {
-          try {
-            $code
-            return "Execution finished";
-          } catch (err) {
-            console.error(err && err.stack ? err.stack : String(err));
-            return "Error: " + String(err);
+      vfsMap[filePath] = code
+
+      terminalRunnerSessionId = targetTerminalSessionId
+      terminalPendingStdinId = null
+
+      if (targetTerminalSessionId == null) {
+        openBottomPanel(BottomPanelTab.OUTPUT)
+        appendOutput("RUN", "Running $filePath with TitanCode Node runner...")
+      }
+      _uiState.update {
+        it.copy(
+          isRunningScript = true,
+          pendingStdinPrompt = null,
+          lastExitCode = null,
+          drawerOpen = false,
+        )
+      }
+
+      val curSettings = settings.value
+      nodeRunner.start(
+        entryFile = filePath,
+        code = code,
+        virtualFiles = vfsMap,
+        envVars = curSettings.envVars,
+        argv = argv,
+        timeoutSec = curSettings.runnerTimeoutSec,
+        onEvent = { ev -> handleRunnerEvent(ev, targetTerminalSessionId) },
+      )
+    }
+  }
+
+  private fun handleRunnerEvent(ev: RunnerEvent, terminalSessionId: String?) {
+    val termSession = terminalSessionId?.let { id -> _uiState.value.terminalSessions.firstOrNull { it.id == id } }
+    val localBackend = termSession?.backend as? LocalShellBackend
+
+    when (ev) {
+      is RunnerEvent.Log -> {
+        if (localBackend != null) {
+          val color = when (ev.level) {
+            "ERROR" -> "\u001b[31m"
+            "WARN" -> "\u001b[33m"
+            else -> ""
           }
-        })();
-      """.trimIndent()
-      webView.loadDataWithBaseURL("https://titancode.local/", "<html><body></body></html>", "text/html", "utf-8", null)
-      delay(80)
-      webView.evaluateJavascript(wrapped) { result ->
-        if (!result.isNullOrBlank() && result != "null") {
-          appendOutput("RESULT", result.trim('"'))
+          val reset = if (color.isNotEmpty()) "\u001b[0m" else ""
+          localBackend.emitExternalOutput("$color${ev.message}$reset\r\n")
+          if (!ev.stack.isNullOrBlank()) {
+            localBackend.emitExternalOutput("\u001b[90m${ev.stack}\u001b[0m\r\n")
+          }
+        } else {
+          appendOutput(ev.level, ev.message, ev.stack)
         }
-        webView.destroy()
+      }
+      is RunnerEvent.WaitingForStdin -> {
+        if (localBackend != null) {
+          terminalPendingStdinId = ev.requestId
+          if (ev.prompt.isNotBlank()) {
+            localBackend.emitExternalOutput(ev.prompt)
+          }
+        } else {
+          if (ev.prompt.isNotBlank()) {
+            appendOutput("STDIN", ev.prompt)
+          }
+          _uiState.update { it.copy(pendingStdinPrompt = ev.requestId to ev.prompt) }
+        }
+      }
+      is RunnerEvent.StdinCleared -> {
+        _uiState.update { it.copy(pendingStdinPrompt = null) }
+      }
+      is RunnerEvent.FsWrite -> {
+        viewModelScope.launch {
+          workspaceRepo.writeFile(ev.path, ev.content)
+          refreshWorkspaceTree()
+        }
+      }
+      is RunnerEvent.FsMkdir -> {
+        viewModelScope.launch {
+          workspaceRepo.createFolder("", ev.path)
+          refreshWorkspaceTree()
+        }
+      }
+      is RunnerEvent.FsDelete -> {
+        viewModelScope.launch {
+          workspaceRepo.delete(ev.path)
+          refreshWorkspaceTree()
+        }
+      }
+      is RunnerEvent.Finished -> {
+        terminalRunnerSessionId = null
+        terminalPendingStdinId = null
+        if (localBackend != null) {
+          localBackend.emitExternalOutput("\u001b[90m[exited with code ${ev.exitCode}]\u001b[0m\r\n")
+          localBackend.emitPrompt()
+        } else {
+          appendOutput("EXIT", "Process exited with code ${ev.exitCode}")
+        }
+        _uiState.update {
+          it.copy(
+            isRunningScript = false,
+            pendingStdinPrompt = null,
+            lastExitCode = ev.exitCode,
+          )
+        }
       }
     }
   }
 
-  fun appendOutput(level: String, message: String) {
+  fun submitRunnerStdin(line: String) {
+    val prompt = _uiState.value.pendingStdinPrompt ?: return
+    appendOutput("INPUT", "> $line")
+    _uiState.update { it.copy(pendingStdinPrompt = null) }
+    nodeRunner.provideStdin(prompt.first, line)
+  }
+
+  fun stopRunningScript() {
+    val termId = terminalRunnerSessionId
+    nodeRunner.stop(emitStopped = true) { ev -> handleRunnerEvent(ev, termId) }
+  }
+
+  fun toggleOutputAutoScroll() {
+    _uiState.update { it.copy(outputAutoScroll = !it.outputAutoScroll) }
+  }
+
+  fun appendOutput(level: String, message: String, stack: String? = null) {
     val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
     _uiState.update { state ->
-      state.copy(outputLogs = (state.outputLogs + OutputLogEntry(ts, level, message)).takeLast(300))
+      state.copy(outputLogs = (state.outputLogs + OutputLogEntry(ts, level, message, stack)).takeLast(400))
     }
   }
 
@@ -807,9 +939,9 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   fun createTerminalSession(customSettings: TitanSettings = settings.value) {
     val id = UUID.randomUUID().toString()
     val num = terminalCounter++
-    val backend = buildBackend(customSettings)
+    val backend = buildBackend(id, customSettings)
     val title = when (customSettings.terminalBackend) {
-      TerminalBackendType.PTY_WEBSOCKET -> "bash #$num"
+      TerminalBackendType.PTY_WEBSOCKET -> "pty #$num"
       TerminalBackendType.LOCAL_SHELL -> "sh #$num"
       TerminalBackendType.TERMUX_BRIDGE -> "termux #$num"
     }
@@ -820,7 +952,18 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         activeTerminalId = id,
       )
     }
+    if (backend is LocalShellBackend) {
+      viewModelScope.launch {
+        backend.missingCommandFlow.collect { cmd ->
+          _uiState.update { it.copy(missingCommandHint = cmd) }
+        }
+      }
+    }
     backend.connect(cols = 80, rows = 24)
+  }
+
+  fun dismissMissingCommandHint() {
+    _uiState.update { it.copy(missingCommandHint = null) }
   }
 
   fun selectTerminalSession(id: String) {
@@ -830,9 +973,8 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   fun closeTerminalSession(id: String) {
     val session = _uiState.value.terminalSessions.firstOrNull { it.id == id } ?: return
     session.backend.disconnect()
-    if (session.backend is LocalShellBackend) {
-      session.backend.dispose()
-    }
+    if (session.backend is LocalShellBackend) session.backend.dispose()
+    if (session.backend is PtyWebSocketBackend) session.backend.dispose()
     _uiState.update { state ->
       val remaining = state.terminalSessions.filterNot { it.id == id }
       val nextId = if (state.activeTerminalId == id) remaining.firstOrNull()?.id else state.activeTerminalId
@@ -845,13 +987,27 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     val old = _uiState.value.terminalSessions.firstOrNull { it.id == id } ?: return
     old.backend.disconnect()
     if (old.backend is LocalShellBackend) old.backend.dispose()
+    if (old.backend is PtyWebSocketBackend) old.backend.dispose()
 
-    val newBackend = buildBackend(currentSettings)
-    val updated = old.copy(backend = newBackend)
+    val newBackend = buildBackend(id, currentSettings)
+    val title = when (currentSettings.terminalBackend) {
+      TerminalBackendType.PTY_WEBSOCKET -> old.title.replaceBefore(" ", "pty")
+      TerminalBackendType.LOCAL_SHELL -> old.title.replaceBefore(" ", "sh")
+      TerminalBackendType.TERMUX_BRIDGE -> old.title.replaceBefore(" ", "termux")
+    }
+    val updated = old.copy(title = title, backend = newBackend)
     _uiState.update { state ->
       state.copy(
-        terminalSessions = state.terminalSessions.map { if (it.id == id) updated else it }
+        missingCommandHint = null,
+        terminalSessions = state.terminalSessions.map { if (it.id == id) updated else it },
       )
+    }
+    if (newBackend is LocalShellBackend) {
+      viewModelScope.launch {
+        newBackend.missingCommandFlow.collect { cmd ->
+          _uiState.update { it.copy(missingCommandHint = cmd) }
+        }
+      }
     }
     newBackend.connect(cols = 80, rows = 24)
   }
@@ -864,9 +1020,35 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(terminalSplit = !it.terminalSplit) }
   }
 
-  private fun buildBackend(s: TitanSettings): TerminalBackend = when (s.terminalBackend) {
+  private fun buildBackend(sessionId: String, s: TitanSettings): TerminalBackend = when (s.terminalBackend) {
     TerminalBackendType.PTY_WEBSOCKET -> PtyWebSocketBackend(s.terminalWsUrl, s.terminalToken)
-    TerminalBackendType.LOCAL_SHELL -> LocalShellBackend(workspaceRepo.workspaceRoot)
+    TerminalBackendType.LOCAL_SHELL -> LocalShellBackend(
+      workspaceDir = workspaceRepo.workspaceRoot,
+      onInterceptNode = { req ->
+        viewModelScope.launch {
+          val openTab = _uiState.value.tabs.firstOrNull { it.path == req.filePath }
+          val code = openTab?.content ?: workspaceRepo.readFile(req.filePath)
+          if (code.isBlank()) {
+            val session = _uiState.value.terminalSessions.firstOrNull { it.id == sessionId }
+            val local = session?.backend as? LocalShellBackend
+            local?.emitExternalOutput("\u001b[31mError: Cannot find module '${req.filePath}'\u001b[0m\r\n")
+            local?.emitPrompt()
+          } else {
+            runJsSandbox(req.filePath, code, argv = req.args, targetTerminalSessionId = sessionId)
+          }
+        }
+      },
+      onInterceptStdin = { typedLine ->
+        val reqId = terminalPendingStdinId
+        if (reqId != null && terminalRunnerSessionId == sessionId) {
+          terminalPendingStdinId = null
+          nodeRunner.provideStdin(reqId, typedLine)
+          true
+        } else {
+          false
+        }
+      },
+    )
     TerminalBackendType.TERMUX_BRIDGE -> TermuxBridgeBackend()
   }
 
@@ -881,9 +1063,11 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   override fun onCleared() {
     super.onCleared()
+    nodeRunner.stop(emitStopped = false)
     _uiState.value.terminalSessions.forEach { session ->
       session.backend.disconnect()
       if (session.backend is LocalShellBackend) session.backend.dispose()
+      if (session.backend is PtyWebSocketBackend) session.backend.dispose()
     }
   }
 }

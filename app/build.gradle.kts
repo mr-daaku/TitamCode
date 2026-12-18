@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.time.LocalDate
 
 plugins {
   alias(libs.plugins.android.application)
@@ -10,6 +11,7 @@ plugins {
 
 val versionFile = rootProject.file("VERSION")
 val titanVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.1.0"
+val titanBuildDate: String = LocalDate.now().toString()
 
 android {
   namespace = "com.example"
@@ -19,10 +21,11 @@ android {
     applicationId = "com.aistudio.titancode.k7m2vx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
+    versionCode = 2
     versionName = titanVersion
 
     buildConfigField("String", "TITAN_VERSION", "\"$titanVersion\"")
+    buildConfigField("String", "BUILD_DATE", "\"$titanBuildDate\"")
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

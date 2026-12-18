@@ -19,16 +19,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Javascript
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,6 +45,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,11 +66,14 @@ import com.example.BuildConfig
 import com.example.fs.CodeLanguage
 import com.example.fs.EditorTab
 import com.example.fs.FsNode
+import com.example.settings.RunMode
 import com.example.settings.TerminalBackendType
 import com.example.settings.TitanSettings
+import com.example.terminal.PtyWebSocketBackend
 import com.example.ui.theme.CodeFontId
 import com.example.ui.theme.TitanTheme
 import com.example.ui.theme.TitanThemeId
+import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
@@ -94,7 +107,7 @@ fun RunSidebarView(
       if (activeTab != null && (activeTab.language == CodeLanguage.JAVASCRIPT || activeTab.language == CodeLanguage.TYPESCRIPT)) {
         RunActionCard(
           title = "Run ${activeTab.name}",
-          subtitle = "Execute JavaScript in sandboxed WebView -> Output panel",
+          subtitle = "Execute CJS/ESM with Node shims -> Output panel",
           icon = Icons.Filled.Javascript,
           onClick = { onRunJs(activeTab.path, activeTab.content) },
           tag = "run_active_js_btn",
@@ -243,6 +256,13 @@ fun SettingsSidebarView(
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
+  val scope = rememberCoroutineScope()
+  var testingConn by remember { mutableStateOf(false) }
+  var testResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+  var newEnvKey by remember { mutableStateOf("") }
+  var newEnvVal by remember { mutableStateOf("") }
+  var revealedEnvKeys by remember { mutableStateOf(setOf<String>()) }
 
   Column(
     modifier = modifier
@@ -336,6 +356,94 @@ fun SettingsSidebarView(
 
       HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
+      // Run With Priority + Timeout
+      SettingSectionLabel("Run with")
+      RunMode.entries.forEach { mode ->
+        SelectableOptionRow(
+          label = mode.label,
+          selected = settings.runMode == mode,
+          onClick = { onUpdateSettings { it.copy(runMode = mode) } },
+          tag = "setting_run_mode_${mode.name}",
+        )
+      }
+
+      SettingSectionLabel("Runner Timeout: ${settings.runnerTimeoutSec}s")
+      Slider(
+        value = settings.runnerTimeoutSec.toFloat(),
+        onValueChange = { v -> onUpdateSettings { it.copy(runnerTimeoutSec = v.toInt().coerceIn(5, 120)) } },
+        valueRange = 5f..120f,
+        colors = SliderDefaults.colors(thumbColor = tokens.accent, activeTrackColor = tokens.accent),
+      )
+
+      HorizontalDivider(color = tokens.border, thickness = 1.dp)
+
+      // Environment Variables (local DataStore, masked in UI)
+      SettingSectionLabel("Environment Variables (process.env)")
+      if (settings.envVars.isEmpty()) {
+        Text("No variables configured. Values are stored locally and masked.", color = tokens.fgMuted, fontSize = 11.sp)
+      } else {
+        settings.envVars.entries.forEach { (k, v) ->
+          val revealed = k in revealedEnvKeys
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(4.dp))
+              .background(tokens.bgInput)
+              .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
+              .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(k, color = tokens.tokVariable, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+              Text(if (revealed) v else "••••••••", color = tokens.fgMuted, fontSize = 11.sp)
+            }
+            IconButton(
+              onClick = {
+                revealedEnvKeys = if (revealed) revealedEnvKeys - k else revealedEnvKeys + k
+              },
+            ) {
+              Icon(
+                imageVector = if (revealed) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                contentDescription = if (revealed) "Hide value" else "Show value",
+                tint = tokens.fgMuted,
+                modifier = Modifier.size(16.dp),
+              )
+            }
+            IconButton(
+              onClick = {
+                onUpdateSettings { s -> s.copy(envVars = s.envVars - k) }
+              },
+            ) {
+              Icon(Icons.Filled.Delete, contentDescription = "Delete $k", tint = tokens.error, modifier = Modifier.size(16.dp))
+            }
+          }
+        }
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.weight(1f)) {
+          SettingsTextInput(value = newEnvKey, placeholder = "KEY", onValueChange = { newEnvKey = it })
+        }
+        Box(modifier = Modifier.weight(1f)) {
+          SettingsTextInput(value = newEnvVal, placeholder = "VALUE", onValueChange = { newEnvVal = it })
+        }
+        IconButton(
+          onClick = {
+            val k = newEnvKey.trim()
+            if (k.isNotEmpty()) {
+              onUpdateSettings { s -> s.copy(envVars = s.envVars + (k to newEnvVal)) }
+              newEnvKey = ""
+              newEnvVal = ""
+            }
+          },
+          modifier = Modifier.testTag("settings_add_env_btn"),
+        ) {
+          Icon(Icons.Filled.Add, contentDescription = "Add environment variable", tint = tokens.accent, modifier = Modifier.size(20.dp))
+        }
+      }
+
+      HorizontalDivider(color = tokens.border, thickness = 1.dp)
+
       // Terminal Backend
       SettingSectionLabel("Terminal Backend")
       TerminalBackendType.entries.forEach { backend ->
@@ -361,18 +469,55 @@ fun SettingsSidebarView(
         onValueChange = { tok -> onUpdateSettings { it.copy(terminalToken = tok) } },
       )
 
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .minimumInteractiveComponentSize()
-          .clip(RoundedCornerShape(4.dp))
-          .background(tokens.accent)
-          .clickable(onClick = onReconnectTerminals)
-          .padding(vertical = 10.dp)
-          .testTag("settings_apply_terminal"),
-        contentAlignment = Alignment.Center,
-      ) {
-        Text("Apply & Reconnect Terminal", color = tokens.fgStatusBar, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+          modifier = Modifier
+            .weight(1f)
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(4.dp))
+            .background(tokens.bgInput)
+            .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
+            .clickable(enabled = !testingConn) {
+              testingConn = true
+              testResult = null
+              scope.launch {
+                val res = PtyWebSocketBackend.testConnection(settings.terminalWsUrl, settings.terminalToken)
+                testResult = res
+                testingConn = false
+              }
+            }
+            .padding(vertical = 10.dp)
+            .testTag("settings_test_connection"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(if (testingConn) "Testing..." else "Test connection", color = tokens.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+
+        Box(
+          modifier = Modifier
+            .weight(1f)
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(4.dp))
+            .background(tokens.accent)
+            .clickable(onClick = onReconnectTerminals)
+            .padding(vertical = 10.dp)
+            .testTag("settings_apply_terminal"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text("Apply & Reconnect", color = tokens.fgStatusBar, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+      }
+
+      testResult?.let { (ok, msg) ->
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          Box(
+            modifier = Modifier
+              .size(8.dp)
+              .clip(CircleShape)
+              .background(if (ok) tokens.ansiBrightGreen else tokens.error),
+          )
+          Text(msg, color = if (ok) tokens.ansiBrightGreen else tokens.error, fontSize = 11.sp)
+        }
       }
 
       HorizontalDivider(color = tokens.border, thickness = 1.dp)
@@ -389,6 +534,7 @@ fun SettingsSidebarView(
       ) {
         Text("About TitanCode", color = tokens.fgActive, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         Text("Version: v${BuildConfig.TITAN_VERSION} (build ${BuildConfig.VERSION_CODE})", color = tokens.fg, fontSize = 12.sp)
+        Text("Build date: ${BuildConfig.BUILD_DATE}", color = tokens.fgMuted, fontSize = 11.sp)
         Text("VS Code-inspired mobile workbench for Android.", color = tokens.fgMuted, fontSize = 11.sp)
       }
     }
@@ -421,7 +567,7 @@ private fun SelectableOptionRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.SpaceBetween,
   ) {
-    Text(label, color = if (selected) tokens.fgActive else tokens.fg, fontSize = 12.sp)
+    Text(label, color = if (selected) tokens.fgActive else tokens.fg, fontSize = 12.sp, modifier = Modifier.weight(1f))
     if (selected) {
       Text("Active", color = tokens.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     }

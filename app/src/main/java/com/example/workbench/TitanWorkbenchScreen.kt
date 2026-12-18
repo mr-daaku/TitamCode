@@ -26,12 +26,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderCopy
@@ -43,7 +52,9 @@ import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
@@ -59,18 +70,27 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -103,6 +123,9 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
   val tokens = TitanTheme.tokens
   val haptics = LocalHapticFeedback.current
 
+  val outputListState = rememberLazyListState()
+  val problemsListState = rememberLazyListState()
+
   val importZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
     if (uri != null) viewModel.importZip(uri)
   }
@@ -113,7 +136,6 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
     if (uri != null) viewModel.importDeviceFolder(uri)
   }
 
-  // Handle system Back cleanly
   BackHandler(enabled = state.htmlPreviewVisible || state.commandPaletteOpen || state.findVisible || state.drawerOpen || state.bottomPanelOpen) {
     when {
       state.htmlPreviewVisible -> viewModel.closeHtmlPreview()
@@ -202,10 +224,10 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
       var tabletSidebarWidthDp by remember { mutableFloatStateOf(270f) }
 
       Column(modifier = Modifier.fillMaxSize()) {
-        // Top Bar (44dp+ touch-safe)
         TopWorkbenchBar(
           activeFileName = state.activeTab?.name ?: "TitanCode",
           isDirty = state.activeTab?.isDirty == true,
+          isRunning = state.isRunningScript,
           onMenuClick = {
             if (isWideLayout) {
               viewModel.selectActivityTab(state.activeSidebarTab, isWideLayout = true)
@@ -214,13 +236,13 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
             }
           },
           onRunClick = { viewModel.runActiveOrProject() },
+          onStopClick = { viewModel.stopRunningScript() },
           onTerminalToggle = { viewModel.toggleBottomPanel() },
           onCommandPalette = { viewModel.openCommandPalette("") },
         )
 
         HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
-        // Middle Area (Desktop Left Activity Bar + Sidebar + Editor + Bottom Panel)
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
           if (isWideLayout) {
             LeftActivityRail(
@@ -235,7 +257,6 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
               Box(modifier = Modifier.width(tabletSidebarWidthDp.dp).fillMaxHeight()) {
                 sidebarContent()
               }
-              // Resizable sidebar divider
               val density = LocalDensity.current
               Box(
                 modifier = Modifier
@@ -253,7 +274,6 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
             }
           }
 
-          // Main Editor + Bottom Panel Stack
           Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
             val panelFraction = if (state.bottomPanelOpen) state.bottomPanelFraction.coerceIn(0.28f, 1.0f) else 0f
             val editorWeight = (1f - panelFraction).coerceAtLeast(0.001f)
@@ -329,6 +349,8 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
             if (state.bottomPanelOpen) {
               BottomWorkbenchPanel(
                 state = state,
+                outputListState = outputListState,
+                problemsListState = problemsListState,
                 totalHeightPx = with(LocalDensity.current) { totalHeightDp.toPx() }.coerceAtLeast(300f),
                 onDragFraction = { viewModel.setBottomPanelFraction(it) },
                 onSnapFraction = { viewModel.setBottomPanelFraction(it) },
@@ -339,8 +361,20 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
                 onCloseTerminal = { viewModel.closeTerminalSession(it) },
                 onToggleSplit = { viewModel.toggleTerminalSplit() },
                 onReconnectTerminal = { viewModel.reconnectTerminalSession(it) },
+                onDismissMissingHint = { viewModel.dismissMissingCommandHint() },
+                onRunInAppFromHint = {
+                  viewModel.dismissMissingCommandHint()
+                  viewModel.runActiveOrProject()
+                },
+                onOpenTerminalSettings = {
+                  viewModel.dismissMissingCommandHint()
+                  viewModel.selectActivityTab(ActivityTab.SETTINGS, isWideLayout = isWideLayout)
+                },
                 onOpenProblem = { path, line -> viewModel.openFile(path, targetLine = line) },
                 onClearOutput = { viewModel.clearOutput() },
+                onToggleOutputAutoScroll = { viewModel.toggleOutputAutoScroll() },
+                onSubmitRunnerStdin = { viewModel.submitRunnerStdin(it) },
+                onStopRunner = { viewModel.stopRunningScript() },
                 settings = settings,
                 modifier = Modifier.weight(panelFraction.coerceAtLeast(0.28f)).fillMaxWidth(),
               )
@@ -348,7 +382,6 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
           }
         }
 
-        // Phone Bottom Activity Bar (52dp + navigationBarsPadding)
         if (!isWideLayout) {
           HorizontalDivider(color = tokens.border, thickness = 1.dp)
           PhoneBottomActivityBar(
@@ -361,16 +394,17 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
           )
         }
 
-        // Status Bar (22dp, blue)
         WorkbenchStatusBar(
           branch = state.gitBranch,
           errorCount = state.errorCount,
           warningCount = state.warningCount,
           activeTab = state.activeTab,
           tabSize = settings.tabSize,
+          lastExitCode = state.lastExitCode,
           toastMessage = state.statusToast,
           onErrorsClick = { viewModel.openBottomPanel(BottomPanelTab.PROBLEMS) },
           onLineColClick = { if (state.activeTab != null) viewModel.setGoToLineOpen(true) },
+          onExitCodeClick = { viewModel.openBottomPanel(BottomPanelTab.OUTPUT) },
           onTerminalClick = { viewModel.openBottomPanel(BottomPanelTab.TERMINAL) },
           modifier = if (isWideLayout) Modifier.navigationBarsPadding() else Modifier,
         )
@@ -409,7 +443,8 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
           PaletteCommand("term", "View: Toggle Terminal", "Open or close integrated terminal", "Ctrl+`") { viewModel.openBottomPanel(BottomPanelTab.TERMINAL) },
           PaletteCommand("probs", "View: Toggle Problems", "Inspect workspace diagnostics") { viewModel.openBottomPanel(BottomPanelTab.PROBLEMS) },
           PaletteCommand("out", "View: Toggle Output", "Inspect Run & Debug output") { viewModel.openBottomPanel(BottomPanelTab.OUTPUT) },
-          PaletteCommand("run", "Run: Execute Active File / Preview", "Preview HTML or run JS") { viewModel.runActiveOrProject() },
+          PaletteCommand("run", "Run: Execute Active File / Preview", "Preview HTML or run JS/MJS") { viewModel.runActiveOrProject() },
+          PaletteCommand("stop", "Run: Stop Running Process", "Terminate active Node runner") { viewModel.stopRunningScript() },
           PaletteCommand("wrap", "View: Toggle Word Wrap", "Wrap long lines in editor") {
             viewModel.updateSettings { it.copy(wordWrap = !it.wordWrap) }
           },
@@ -463,8 +498,10 @@ fun TitanWorkbenchScreen(viewModel: WorkbenchViewModel) {
 private fun TopWorkbenchBar(
   activeFileName: String,
   isDirty: Boolean,
+  isRunning: Boolean,
   onMenuClick: () -> Unit,
   onRunClick: () -> Unit,
+  onStopClick: () -> Unit,
   onTerminalToggle: () -> Unit,
   onCommandPalette: () -> Unit,
 ) {
@@ -489,8 +526,27 @@ private fun TopWorkbenchBar(
       overflow = TextOverflow.Ellipsis,
       modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
     )
-    IconButton(onClick = onRunClick, modifier = Modifier.testTag("topbar_run")) {
-      Icon(Icons.Filled.PlayArrow, contentDescription = "Run active file", tint = tokens.ansiBrightGreen, modifier = Modifier.size(22.dp))
+    if (isRunning) {
+      Row(
+        modifier = Modifier
+          .minimumInteractiveComponentSize()
+          .clip(RoundedCornerShape(4.dp))
+          .background(tokens.error.copy(alpha = 0.22f))
+          .border(1.dp, tokens.error, RoundedCornerShape(4.dp))
+          .clickable(onClick = onStopClick)
+          .padding(horizontal = 8.dp, vertical = 4.dp)
+          .testTag("topbar_stop_chip"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Icon(Icons.Filled.Stop, contentDescription = "Stop running process", tint = tokens.error, modifier = Modifier.size(14.dp))
+        Text("RUNNING… (Stop)", color = tokens.error, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+      }
+      Spacer(modifier = Modifier.width(4.dp))
+    } else {
+      IconButton(onClick = onRunClick, modifier = Modifier.testTag("topbar_run")) {
+        Icon(Icons.Filled.PlayArrow, contentDescription = "Run active file", tint = tokens.ansiBrightGreen, modifier = Modifier.size(22.dp))
+      }
     }
     IconButton(onClick = onTerminalToggle, modifier = Modifier.testTag("topbar_terminal")) {
       Icon(Icons.Filled.Terminal, contentDescription = "Toggle bottom panel", tint = tokens.fg, modifier = Modifier.size(19.dp))
@@ -607,6 +663,8 @@ private fun activityTabIcon(tab: ActivityTab): ImageVector = when (tab) {
 @Composable
 private fun BottomWorkbenchPanel(
   state: WorkbenchUiState,
+  outputListState: LazyListState,
+  problemsListState: LazyListState,
   totalHeightPx: Float,
   onDragFraction: (Float) -> Unit,
   onSnapFraction: (Float) -> Unit,
@@ -617,14 +675,21 @@ private fun BottomWorkbenchPanel(
   onCloseTerminal: (String) -> Unit,
   onToggleSplit: () -> Unit,
   onReconnectTerminal: (String) -> Unit,
+  onDismissMissingHint: () -> Unit,
+  onRunInAppFromHint: () -> Unit,
+  onOpenTerminalSettings: () -> Unit,
   onOpenProblem: (String, Int) -> Unit,
   onClearOutput: () -> Unit,
+  onToggleOutputAutoScroll: () -> Unit,
+  onSubmitRunnerStdin: (String) -> Unit,
+  onStopRunner: () -> Unit,
   settings: com.example.settings.TitanSettings,
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
+  val clipboard = LocalClipboardManager.current
+
   Column(modifier = modifier.background(tokens.bgPanel)) {
-    // Draggable handle + snap controls (30% / 60% / 100%)
     Box(
       modifier = Modifier
         .fillMaxWidth()
@@ -657,7 +722,6 @@ private fun BottomWorkbenchPanel(
       )
     }
 
-    // Panel Tabs Header
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -713,6 +777,10 @@ private fun BottomWorkbenchPanel(
         activeSessionId = state.activeTerminalId,
         splitEnabled = state.terminalSplit,
         settings = settings,
+        missingCommandHint = state.missingCommandHint,
+        onDismissMissingHint = onDismissMissingHint,
+        onRunInAppFromHint = onRunInAppFromHint,
+        onOpenTerminalSettings = onOpenTerminalSettings,
         onSelectSession = onSelectTerminal,
         onNewSession = onNewTerminal,
         onCloseSession = onCloseTerminal,
@@ -726,7 +794,7 @@ private fun BottomWorkbenchPanel(
             Text("No problems detected in workspace.", color = tokens.fgMuted, fontSize = 13.sp)
           }
         } else {
-          LazyColumn(modifier = Modifier.fillMaxSize()) {
+          LazyColumn(state = problemsListState, modifier = Modifier.fillMaxSize()) {
             items(state.diagnostics) { diag ->
               val icon = when (diag.severity) {
                 DiagnosticSeverity.ERROR -> Icons.Filled.ErrorOutline
@@ -757,36 +825,172 @@ private fun BottomWorkbenchPanel(
         }
       }
       BottomPanelTab.OUTPUT -> {
+        LaunchedEffect(state.outputLogs.size, state.outputAutoScroll) {
+          if (state.outputAutoScroll && state.outputLogs.isNotEmpty()) {
+            outputListState.scrollToItem(state.outputLogs.lastIndex)
+          }
+        }
+
         Column(modifier = Modifier.fillMaxSize()) {
           Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(tokens.bgSidebar)
+              .padding(horizontal = 8.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
           ) {
-            Text(
-              text = "Clear Output",
-              color = tokens.accent,
-              fontSize = 11.sp,
-              modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clickable(onClick = onClearOutput)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-          }
-          LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
-            items(state.outputLogs) { log ->
-              Text(
-                text = "[${log.timestamp}] [${log.level}] ${log.message}",
-                color = if (log.level.contains("ERROR")) tokens.error else tokens.fg,
-                fontFamily = JetBrainsMonoFamily,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(vertical = 2.dp),
+            if (state.isRunningScript) {
+              IconButton(onClick = onStopRunner, modifier = Modifier.testTag("output_stop_btn")) {
+                Icon(Icons.Filled.Stop, contentDescription = "Stop script", tint = tokens.error, modifier = Modifier.size(18.dp))
+              }
+            }
+            IconButton(onClick = onToggleOutputAutoScroll, modifier = Modifier.testTag("output_autoscroll_btn")) {
+              Icon(
+                Icons.Filled.VerticalAlignBottom,
+                contentDescription = "Toggle auto-scroll",
+                tint = if (state.outputAutoScroll) tokens.accent else tokens.fgMuted,
+                modifier = Modifier.size(17.dp),
               )
+            }
+            IconButton(
+              onClick = {
+                val allText = state.outputLogs.joinToString("\n") { entry ->
+                  val base = "[${entry.timestamp}] [${entry.level}] ${entry.message}"
+                  if (entry.stack.isNullOrBlank()) base else "$base\n${entry.stack}"
+                }
+                clipboard.setText(AnnotatedString(allText))
+              },
+              modifier = Modifier.testTag("output_copy_all_btn"),
+            ) {
+              Icon(Icons.Filled.ContentCopy, contentDescription = "Copy all output", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
+            }
+            IconButton(onClick = onClearOutput, modifier = Modifier.testTag("output_clear_btn")) {
+              Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear output", tint = tokens.fgMuted, modifier = Modifier.size(17.dp))
+            }
+          }
+
+          LazyColumn(
+            state = outputListState,
+            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+          ) {
+            items(state.outputLogs) { log ->
+              val msgColor = when {
+                log.level.contains("ERROR") -> tokens.error
+                log.level.contains("WARN") -> tokens.warning
+                log.level == "STDIN" || log.level == "INPUT" -> tokens.ansiBrightCyan
+                else -> tokens.fg
+              }
+              Column(modifier = Modifier.padding(vertical = 2.dp)) {
+                Text(
+                  text = "[${log.timestamp}] [${log.level}] ${log.message}",
+                  color = msgColor,
+                  fontFamily = JetBrainsMonoFamily,
+                  fontSize = 12.sp,
+                )
+                if (!log.stack.isNullOrBlank()) {
+                  ClickableStackTraceText(
+                    stackText = log.stack,
+                    onFrameClick = { file, line -> onOpenProblem(file, line) },
+                  )
+                }
+              }
+            }
+          }
+
+          // Stdin Input Bar — visible ONLY while script is waiting for readline / stdin
+          if (state.pendingStdinPrompt != null) {
+            var stdinValue by remember(state.pendingStdinPrompt?.first) { mutableStateOf("") }
+            HorizontalDivider(color = tokens.border, thickness = 1.dp)
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .background(tokens.bgSidebar)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .testTag("output_stdin_bar"),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(">", color = tokens.accent, fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+              Spacer(modifier = Modifier.width(8.dp))
+              Box(modifier = Modifier.weight(1f)) {
+                if (stdinValue.isEmpty()) {
+                  Text("Type input and press Send", color = tokens.fgMuted, fontSize = 12.sp)
+                }
+                BasicTextField(
+                  value = stdinValue,
+                  onValueChange = { stdinValue = it },
+                  singleLine = true,
+                  cursorBrush = SolidColor(tokens.accent),
+                  textStyle = TextStyle(color = tokens.fgActive, fontFamily = JetBrainsMonoFamily, fontSize = 13.sp),
+                  keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                  keyboardActions = KeyboardActions(
+                    onSend = {
+                      onSubmitRunnerStdin(stdinValue)
+                      stdinValue = ""
+                    },
+                  ),
+                  modifier = Modifier.fillMaxWidth().testTag("output_stdin_input"),
+                )
+              }
+              IconButton(
+                onClick = {
+                  onSubmitRunnerStdin(stdinValue)
+                  stdinValue = ""
+                },
+                modifier = Modifier.testTag("output_stdin_send"),
+              ) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send input", tint = tokens.accent, modifier = Modifier.size(18.dp))
+              }
             }
           }
         }
       }
     }
   }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun ClickableStackTraceText(
+  stackText: String,
+  onFrameClick: (file: String, line: Int) -> Unit,
+) {
+  val tokens = TitanTheme.tokens
+  val frameRegex = remember { Regex("([A-Za-z0-9_./-]+\\.[A-Za-z0-9]+):(\\d+)(?::\\d+)?") }
+  val annotated = remember(stackText, tokens) {
+    buildAnnotatedString {
+      append(stackText)
+      frameRegex.findAll(stackText).forEach { match ->
+        val file = match.groupValues[1]
+        val line = match.groupValues[2]
+        addStyle(
+          SpanStyle(color = tokens.info, textDecoration = TextDecoration.Underline),
+          match.range.first,
+          match.range.last + 1,
+        )
+        addStringAnnotation(
+          tag = "STACK_LOC",
+          annotation = "$file|$line",
+          start = match.range.first,
+          end = match.range.last + 1,
+        )
+      }
+    }
+  }
+
+  ClickableText(
+    text = annotated,
+    style = TextStyle(color = tokens.fgMuted, fontFamily = JetBrainsMonoFamily, fontSize = 11.sp),
+    onClick = { offset ->
+      annotated.getStringAnnotations("STACK_LOC", offset, offset).firstOrNull()?.let { ann ->
+        val parts = ann.item.split('|')
+        val file = parts.getOrNull(0) ?: return@let
+        val line = parts.getOrNull(1)?.toIntOrNull() ?: 1
+        onFrameClick(file, line)
+      }
+    },
+    modifier = Modifier.padding(top = 2.dp),
+  )
 }
 
 @Composable
@@ -796,9 +1000,11 @@ private fun WorkbenchStatusBar(
   warningCount: Int,
   activeTab: com.example.fs.EditorTab?,
   tabSize: Int,
+  lastExitCode: Int?,
   toastMessage: String?,
   onErrorsClick: () -> Unit,
   onLineColClick: () -> Unit,
+  onExitCodeClick: () -> Unit,
   onTerminalClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -822,6 +1028,15 @@ private fun WorkbenchStatusBar(
         fontSize = 11.sp,
         modifier = Modifier.clickable(onClick = onErrorsClick).testTag("status_problems"),
       )
+      if (lastExitCode != null) {
+        Text(
+          text = "Exit: $lastExitCode",
+          color = tokens.fgStatusBar,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier.clickable(onClick = onExitCodeClick).testTag("status_exit_code"),
+        )
+      }
       if (toastMessage != null) {
         Text(toastMessage, color = tokens.fgStatusBar, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
       }

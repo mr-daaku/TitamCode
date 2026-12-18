@@ -1,5 +1,6 @@
 package com.example.terminal
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,8 +33,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Splitscreen
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,17 +49,21 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -80,6 +88,10 @@ fun TerminalPanelView(
   activeSessionId: String?,
   splitEnabled: Boolean,
   settings: TitanSettings,
+  missingCommandHint: String?,
+  onDismissMissingHint: () -> Unit,
+  onRunInAppFromHint: () -> Unit,
+  onOpenTerminalSettings: () -> Unit,
   onSelectSession: (String) -> Unit,
   onNewSession: () -> Unit,
   onCloseSession: (String) -> Unit,
@@ -90,7 +102,12 @@ fun TerminalPanelView(
   val tokens = TitanTheme.tokens
   val clipboard = LocalClipboardManager.current
   val haptics = LocalHapticFeedback.current
-  var terminalFontSize by remember(settings.fontSizeSp) { mutableFloatStateOf((settings.fontSizeSp - 1).coerceIn(10, 22).toFloat()) }
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val inputFocusRequester = remember { FocusRequester() }
+  val scrollStates = remember { mutableStateMapOf<String, ScrollState>() }
+  var terminalFontSize by remember(settings.fontSizeSp) {
+    mutableFloatStateOf((settings.fontSizeSp - 1).coerceIn(10, 22).toFloat())
+  }
   var ctrlActive by remember { mutableStateOf(false) }
   var altActive by remember { mutableStateOf(false) }
 
@@ -119,9 +136,8 @@ fun TerminalPanelView(
           val connState by session.backend.status.collectAsState()
           val dotColor = when (connState) {
             TerminalConnectionState.CONNECTED -> tokens.ansiBrightGreen
-            TerminalConnectionState.CONNECTING -> tokens.warning
-            TerminalConnectionState.ERROR -> tokens.error
-            TerminalConnectionState.DISCONNECTED -> tokens.fgMuted
+            TerminalConnectionState.CONNECTING, TerminalConnectionState.RECONNECTING -> tokens.warning
+            TerminalConnectionState.ERROR, TerminalConnectionState.DISCONNECTED -> tokens.error
           }
           Row(
             modifier = Modifier
@@ -137,6 +153,12 @@ fun TerminalPanelView(
           ) {
             Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
             Text(session.title, color = if (isSelected) tokens.fgActive else tokens.fgMuted, fontSize = 11.sp)
+            Text(
+              text = connState.label,
+              color = dotColor,
+              fontSize = 9.sp,
+              fontWeight = FontWeight.Medium,
+            )
             if (sessions.size > 1) {
               Icon(
                 imageVector = Icons.Filled.Close,
@@ -187,13 +209,86 @@ fun TerminalPanelView(
       }
     }
 
+    // Inline Hint Card for missing local tools (node/npm/git/python/pip)
+    if (missingCommandHint != null) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(tokens.bgSidebar)
+          .border(1.dp, tokens.warning.copy(alpha = 0.7f))
+          .padding(10.dp)
+          .testTag("terminal_missing_hint_card"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = tokens.warning, modifier = Modifier.size(16.dp))
+            Text(
+              text = "`$missingCommandHint` is not installed in the local Android shell.",
+              color = tokens.fgActive,
+              fontSize = 12.sp,
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
+          Icon(
+            Icons.Filled.Close,
+            contentDescription = "Dismiss hint",
+            tint = tokens.fgMuted,
+            modifier = Modifier.size(16.dp).clickable(onClick = onDismissMissingHint),
+          )
+        }
+        Text(
+          text = "Options: (1) Run the file with the ▶ in-app runner  (2) Connect a PTY server (Settings -> Terminal)  (3) Termux bridge (coming v0.3).",
+          color = tokens.fgMuted,
+          fontSize = 11.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(4.dp))
+              .background(tokens.accent)
+              .clickable(onClick = onRunInAppFromHint)
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .testTag("hint_run_in_app_btn"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = tokens.fgStatusBar, modifier = Modifier.size(14.dp))
+            Text("Run in app", color = tokens.fgStatusBar, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+          }
+          Row(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(4.dp))
+              .background(tokens.bgInput)
+              .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
+              .clickable(onClick = onOpenTerminalSettings)
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .testTag("hint_terminal_settings_btn"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(Icons.Filled.Settings, contentDescription = null, tint = tokens.fg, modifier = Modifier.size(14.dp))
+            Text("Terminal settings", color = tokens.fg, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+          }
+        }
+      }
+    }
+
     HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
-    // Terminal Viewport(s) with pinch-zoom
+    // Terminal Viewport(s) with tap-to-focus keyboard & pinch-zoom
     Box(
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth()
+        .clickable {
+          runCatching {
+            inputFocusRequester.requestFocus()
+            keyboardController?.show()
+          }
+        }
         .pointerInput(Unit) {
           detectTransformGestures { _, _, zoom, _ ->
             if (zoom != 1f) {
@@ -208,8 +303,11 @@ fun TerminalPanelView(
         }
       } else if (secondarySession != null) {
         Row(modifier = Modifier.fillMaxSize()) {
+          val s1 = scrollStates.getOrPut(activeSession.id) { ScrollState(0) }
+          val s2 = scrollStates.getOrPut(secondarySession.id) { ScrollState(0) }
           TerminalPaneCanvas(
             session = activeSession,
+            scrollState = s1,
             fontSizeSp = terminalFontSize,
             settings = settings,
             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -217,14 +315,17 @@ fun TerminalPanelView(
           Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(tokens.border))
           TerminalPaneCanvas(
             session = secondarySession,
+            scrollState = s2,
             fontSizeSp = terminalFontSize,
             settings = settings,
             modifier = Modifier.weight(1f).fillMaxHeight(),
           )
         }
       } else {
+        val s1 = scrollStates.getOrPut(activeSession.id) { ScrollState(0) }
         TerminalPaneCanvas(
           session = activeSession,
+          scrollState = s1,
           fontSizeSp = terminalFontSize,
           settings = settings,
           modifier = Modifier.fillMaxSize(),
@@ -234,7 +335,7 @@ fun TerminalPanelView(
 
     HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
-    // Extra-Keys Row (Esc, Tab, Ctrl, Alt, Arrows, |, ~, /, -)
+    // Extra-Keys Row (Esc, Tab, Ctrl, Alt, Arrows, |, ~, /, -, $, Home, End, PgUp, PgDn)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -269,6 +370,11 @@ fun TerminalPanelView(
         "~" to "~",
         "/" to "/",
         "-" to "-",
+        "$" to "$",
+        "Home" to "\u001b[H",
+        "End" to "\u001b[F",
+        "PgUp" to "\u001b[5~",
+        "PgDn" to "\u001b[6~",
       ).forEach { (label, seq) ->
         ExtraKeyButton(label, active = false) {
           if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -277,7 +383,7 @@ fun TerminalPanelView(
       }
     }
 
-    // Command Input Bar
+    // Command Input Bar (also focused when tapping terminal viewport)
     if (activeSession != null) {
       var inputText by remember(activeSession.id) { mutableStateOf("") }
       Row(
@@ -332,7 +438,10 @@ fun TerminalPanelView(
                 inputText = ""
               }
             ),
-            modifier = Modifier.fillMaxWidth().testTag("terminal_input"),
+            modifier = Modifier
+              .fillMaxWidth()
+              .focusRequester(inputFocusRequester)
+              .testTag("terminal_input"),
           )
         }
         IconButton(
@@ -352,12 +461,12 @@ fun TerminalPanelView(
 @Composable
 private fun TerminalPaneCanvas(
   session: TerminalSession,
+  scrollState: ScrollState,
   fontSizeSp: Float,
   settings: TitanSettings,
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
-  val scrollState = rememberScrollState()
   var renderTick by remember(session.id) { mutableIntStateOf(0) }
 
   LaunchedEffect(session.id) {
@@ -368,7 +477,9 @@ private fun TerminalPaneCanvas(
   }
 
   LaunchedEffect(renderTick) {
-    scrollState.scrollTo(scrollState.maxValue)
+    if (renderTick > 0) {
+      scrollState.scrollTo(scrollState.maxValue)
+    }
   }
 
   val renderedText = remember(renderTick, tokens) {

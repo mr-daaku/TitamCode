@@ -1,24 +1,35 @@
 package com.example
 
+import androidx.compose.ui.graphics.Color
 import com.example.editor.DiagnosticSeverity
 import com.example.editor.DiagnosticsAnalyzer
 import com.example.editor.SymbolExtractor
 import com.example.editor.SyntaxHighlighter
 import com.example.fs.CodeLanguage
 import com.example.terminal.AnsiTerminalBuffer
+import com.example.terminal.LocalShellBackend
+import com.example.terminal.NodeInterceptRequest
 import com.example.ui.theme.DarkPlusTokens
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class TitanCodeCoreTest {
 
   @Test
-  fun syntaxHighlighterProducesSpanStylesForJavaScript() {
-    val code = "const x = 42; // comment\nfunction greet(name) { return \"hi\"; }"
-    val annotated = SyntaxHighlighter.highlight(code, CodeLanguage.JAVASCRIPT, DarkPlusTokens)
+  fun syntaxHighlighterProducesSpanStylesWithoutFilledBracketBox() {
+    val code = "function greet() { return \"hi\"; }"
+    val activeBrackets = SyntaxHighlighter.findMatchingBracketPair(code, 18)
+    val annotated = SyntaxHighlighter.highlight(
+      text = code,
+      language = CodeLanguage.JAVASCRIPT,
+      tokens = DarkPlusTokens,
+      activeBracketOffsets = activeBrackets,
+    )
     assertEquals(code, annotated.text)
     assertTrue(annotated.spanStyles.isNotEmpty())
+    assertTrue(annotated.spanStyles.none { it.item.background == DarkPlusTokens.bgSelection })
   }
 
   @Test
@@ -56,5 +67,21 @@ class TitanCodeCoreTest {
     val md = "# Title\n## Setup"
     val mdSymbols = SymbolExtractor.extract(md, CodeLanguage.MARKDOWN)
     assertEquals(2, mdSymbols.size)
+  }
+
+  @Test
+  fun localShellBackendInterceptsNodeCommand() {
+    val intercepted = mutableListOf<NodeInterceptRequest>()
+    val tmpDir = File(System.getProperty("java.io.tmpdir"), "titancode_test_ws").apply { mkdirs() }
+    val backend = LocalShellBackend(
+      workspaceDir = tmpDir,
+      onInterceptNode = { intercepted.add(it) },
+    )
+    backend.write("node first.mjs --flag\r")
+    assertEquals(1, intercepted.size)
+    assertEquals("first.mjs", intercepted[0].filePath)
+    assertEquals(listOf("--flag"), intercepted[0].args)
+    backend.dispose()
+    tmpDir.deleteRecursively()
   }
 }

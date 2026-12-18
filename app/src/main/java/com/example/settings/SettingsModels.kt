@@ -4,9 +4,15 @@ import com.example.ui.theme.CodeFontId
 import com.example.ui.theme.TitanThemeId
 
 enum class TerminalBackendType(val label: String, val badge: String) {
-  PTY_WEBSOCKET("PTY WebSocket", "Default v0.1.0"),
+  PTY_WEBSOCKET("Remote PTY (WebSocket)", "Default"),
   LOCAL_SHELL("Local Shell (/system/bin/sh)", "Experimental"),
   TERMUX_BRIDGE("Termux Bridge", "v0.3.x Stub"),
+}
+
+enum class RunMode(val label: String) {
+  AUTO("Auto (Terminal if Node connected, else In-app)"),
+  IN_APP("In-app Runner"),
+  TERMINAL("Terminal"),
 }
 
 data class TitanSettings(
@@ -21,4 +27,7 @@ data class TitanSettings(
   val terminalBackend: TerminalBackendType = TerminalBackendType.PTY_WEBSOCKET,
   val terminalWsUrl: String = "ws://10.0.2.2:7070",
   val terminalToken: String = "titancode-dev-token",
+  val runMode: RunMode = RunMode.AUTO,
+  val runnerTimeoutSec: Int = 30,
+  val envVars: Map<String, String> = emptyMap(),
 )

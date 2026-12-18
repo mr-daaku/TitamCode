@@ -319,6 +319,22 @@ fun CodeEditorPane(
                 )
               }
             }
+            // Subtle 1px/1dp outline around matched bracket pairs (VS Code style)
+            val padX = 8.dp.toPx()
+            val padY = 8.dp.toPx()
+            activeBrackets.forEach { offset ->
+              if (offset in 0 until fieldValue.text.length) {
+                runCatching {
+                  val box = layout.getBoundingBox(offset)
+                  drawRect(
+                    color = tokens.accent.copy(alpha = 0.85f),
+                    topLeft = Offset(box.left + padX, box.top + padY),
+                    size = Size(box.width.coerceAtLeast(6f), box.height),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()),
+                  )
+                }
+              }
+            }
           }
           .padding(horizontal = 8.dp, vertical = 8.dp),
       ) {

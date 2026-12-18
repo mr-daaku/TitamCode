@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.1
+### Fixed
+- Run: `require is not defined` -> new Node-compatible in-app runner (CJS + ESM, readline/fs/path shims)
+- Terminal: clear hints when node/npm/git are missing in the local shell; `node file.js` handled by in-app runner
+
+### Added
+- Terminal settings with Test connection + connection status chip
+- Output panel input bar, Stop button, clickable stack traces
+
+### Changed
+- Bracket match highlight style
+
 ## v0.1.0 (2026-12-17)
 - Initial TitanCode Android workbench built with Jetpack Compose and Material 3
 - VS Code Dark+, Light+, and High Contrast themes with bundled JetBrains Mono, Fira Code, and IBM Plex Mono fonts
