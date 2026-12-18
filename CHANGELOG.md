@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.3 (2026-12-18)
+### Fixed
+- **NodeRunner Event Loop (Early Exit):** Emulated the Node.js event loop inside the runner worker so scripts never exit early with code `0` while async work is still pending.
+- Wrapped and tracked `fetch`, `XMLHttpRequest`, `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`, `setImmediate`/`clearImmediate` (including `timers`, `timers/promises`, and `.unref()`/`.ref()` handles), async `fs`/`fs.promises` I/O, and active `readline` interfaces (`rl.question`, `rl.prompt`, `rl.on("line", ...)` until `rl.close()`).
+- Added global `unhandledrejection` and `error` event handlers inside the worker so rejections in unawaited async calls (such as `main();`) and timer callbacks report `[user code] ... -> Error: ...` and exit with code `1`.
+- Fixed a race condition between `NodeRunner.start()` and `NodeRunner.stop()` (`runGeneration` guard) so tapping **Stop** reliably cancels a running script with exit code `130`.
+
 ## v0.1.2 (2026-12-18)
 ### Fixed
 - **P0-A (NodeRunner):** Fixed `Uncaught ReferenceError: payload is not defined` inside Worker bootstrap by passing `initialPayload` via explicit `{ type: "init", payload: initialPayload }` postMessage handshake.

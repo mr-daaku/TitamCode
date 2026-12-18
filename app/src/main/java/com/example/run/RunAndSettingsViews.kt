@@ -781,15 +781,23 @@ fun SettingsSidebarView(
       title = { Text("TitanCode Changelog", color = tokens.fgActive, fontSize = 16.sp) },
       text = {
         Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text("v0.1.2 (Current)", color = tokens.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+          Text("v0.1.3 (Current)", color = tokens.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+          Text(
+            "• Emulated Node.js event loop in NodeRunner: stays alive for pending fetch/XHR, timers (setTimeout/setInterval/setImmediate), async fs/fs.promises I/O, active readline interfaces, and unawaited async calls.\n" +
+              "• Added unhandledrejection & worker error listeners reporting user code errors with 'Error: ...' and exit code 1.\n" +
+              "• Fixed start()/stop() generation race so the Stop button cancels running scripts reliably with exit code 130.",
+            color = tokens.fg,
+            fontSize = 12.sp,
+          )
+          Text("v0.1.2", color = tokens.fgActive, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
           Text(
             "• Fixed 'payload is not defined' in Node runner + user vs internal error attribution with Report Issue copy.\n" +
               "• Added TitanShell offline terminal with PowerShell & Bash profiles, pipes, redirects, git, npm, python/packs.\n" +
               "• Added Desktop project manager with Blank (0 files), Templates, ZIP unwrap import, Git clone, sort & timestamps.\n" +
               "• Redesigned workspace with 2 main tabs (Codebase / Terminal), swipe & split view, enhanced Explorer & .env masking.\n" +
               "• Added Language Pack Manager and {t:} brand logo + adaptive monochrome icon.",
-            color = tokens.fg,
-            fontSize = 12.sp,
+            color = tokens.fgMuted,
+            fontSize = 11.sp,
           )
           Text("v0.1.1", color = tokens.fgActive, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
           Text("• Added CJS/ESM NodeRunner shims, readline stdin bar, Stop button, and PTY test connection.", color = tokens.fgMuted, fontSize = 11.sp)

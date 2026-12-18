@@ -36,6 +36,7 @@ class NodeRunner(private val context: Context) {
   private var activeWebView: WebView? = null
   private var timeoutRunnable: Runnable? = null
   private var isRunning = false
+  private var runGeneration = 0L
 
   @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
   fun start(
@@ -48,10 +49,12 @@ class NodeRunner(private val context: Context) {
     stripTypeScript: Boolean = false,
     onEvent: (RunnerEvent) -> Unit,
   ) {
-    stop(emitStopped = false)
+    val gen = ++runGeneration
     isRunning = true
 
     mainHandler.post {
+      if (gen != runGeneration || !isRunning) return@post
+      cleanupWebViewOnly(preserveRunning = true)
       val webView = WebView(context.applicationContext)
       activeWebView = webView
       webView.settings.javaScriptEnabled = true
@@ -86,7 +89,7 @@ class NodeRunner(private val context: Context) {
         @JavascriptInterface
         fun onDone(exitCode: Int) {
           mainHandler.post {
-            if (activeWebView === webView) {
+            if (isRunning && activeWebView === webView && gen == runGeneration) {
               cleanupWebViewOnly()
               onEvent(RunnerEvent.Finished(exitCode))
             }
@@ -98,7 +101,7 @@ class NodeRunner(private val context: Context) {
 
       val timeoutMs = (timeoutSec.coerceIn(5, 300) * 1000L)
       val tRunnable = Runnable {
-        if (isRunning && activeWebView === webView) {
+        if (isRunning && activeWebView === webView && gen == runGeneration) {
           onEvent(
             RunnerEvent.Log(
               level = "ERROR",
@@ -136,8 +139,11 @@ class NodeRunner(private val context: Context) {
   }
 
   fun stop(emitStopped: Boolean = true, onEvent: ((RunnerEvent) -> Unit)? = null) {
+    val wasRunning = isRunning
+    runGeneration++
+    isRunning = false
     mainHandler.post {
-      if (isRunning) {
+      if (wasRunning || activeWebView != null) {
         cleanupWebViewOnly()
         if (emitStopped) {
           onEvent?.invoke(RunnerEvent.Log("WARN", "[user code] Process terminated by user (Stop)."))
@@ -147,8 +153,10 @@ class NodeRunner(private val context: Context) {
     }
   }
 
-  private fun cleanupWebViewOnly() {
-    isRunning = false
+  private fun cleanupWebViewOnly(preserveRunning: Boolean = false) {
+    if (!preserveRunning) {
+      isRunning = false
+    }
     timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
     timeoutRunnable = null
     activeWebView?.let { wv ->
@@ -176,10 +184,25 @@ class NodeRunner(private val context: Context) {
     let __activePayload = null;
     let __vfs = {};
     const __dirs = new Set(["", "."]);
-    let __pendingAsync = 0;
+    let __entryRunning = false;
     let __exited = false;
+    let __exitCheckTimer = null;
     const __stdinWaiters = new Map();
+    const __activeReadlines = new Set();
+    const __activeFetches = new Set();
+    const __activeXhrs = new Set();
+    const __activeTimeouts = new Set();
+    const __activeIntervals = new Set();
+    const __activeImmediates = new Set();
+    const __activeFsOps = new Set();
     let __stdinSeq = 1;
+
+    const __origSetTimeout = self.setTimeout.bind(self);
+    const __origClearTimeout = self.clearTimeout.bind(self);
+    const __origSetInterval = self.setInterval.bind(self);
+    const __origClearInterval = self.clearInterval.bind(self);
+    const __origFetch = typeof self.fetch === "function" ? self.fetch.bind(self) : null;
+    const __origXHR = typeof self.XMLHttpRequest === "function" ? self.XMLHttpRequest : null;
 
     function __normalizePath(p) {
       if (!p) return "";
@@ -232,6 +255,27 @@ class NodeRunner(private val context: Context) {
       return m ? m[1] : (entryFile + ":1:1");
     }
 
+    function __formatErrorMessage(err) {
+      if (err instanceof Error) {
+        const name = err.name || "Error";
+        const m = err.message || "";
+        if (!m) return "Error: " + name;
+        if (name === "Error") return "Error: " + m;
+        return "Error: " + name + ": " + m;
+      }
+      const s = String(err || "Unknown error");
+      return s.startsWith("Error:") ? s : ("Error: " + s);
+    }
+
+    function __reportUserError(userErr) {
+      const entryFile = (__activePayload && __activePayload.entryFile) || "script.js";
+      const rawStack = userErr && userErr.stack ? userErr.stack : String(userErr);
+      const loc = __extractLocation(rawStack, entryFile);
+      const stack = __rewriteStack(rawStack, entryFile);
+      const formatted = __formatErrorMessage(userErr);
+      __emitLog("ERROR", ["[user code] " + loc + " -> " + formatted], stack, false);
+    }
+
     function __emitLog(level, args, stack, isInternal) {
       const msg = args.map(a => __formatVal(a)).join(" ");
       self.postMessage({
@@ -243,19 +287,65 @@ class NodeRunner(private val context: Context) {
       });
     }
 
+    function __hasPendingWork() {
+      return __entryRunning
+        || __stdinWaiters.size > 0
+        || __activeReadlines.size > 0
+        || __activeFetches.size > 0
+        || __activeXhrs.size > 0
+        || __activeTimeouts.size > 0
+        || __activeIntervals.size > 0
+        || __activeImmediates.size > 0
+        || __activeFsOps.size > 0;
+    }
+
+    function __scheduleExitCheck() {
+      if (__exited) return;
+      if (__exitCheckTimer !== null) {
+        __origClearTimeout(__exitCheckTimer);
+        __exitCheckTimer = null;
+      }
+      if (__hasPendingWork()) return;
+      __exitCheckTimer = __origSetTimeout(() => {
+        __exitCheckTimer = null;
+        if (__exited || __hasPendingWork()) return;
+        Promise.resolve().then(() => {
+          if (__exited || __hasPendingWork()) return;
+          __exitCheckTimer = __origSetTimeout(() => {
+            __exitCheckTimer = null;
+            if (!__exited && !__hasPendingWork()) {
+              __exit(0);
+            }
+          }, 15);
+        });
+      }, 15);
+    }
+
     function __exit(code) {
       if (__exited) return;
       __exited = true;
+      if (__exitCheckTimer !== null) {
+        __origClearTimeout(__exitCheckTimer);
+        __exitCheckTimer = null;
+      }
+      for (const id of __activeTimeouts) __origClearTimeout(id);
+      for (const id of __activeIntervals) __origClearInterval(id);
+      for (const id of __activeImmediates) __origClearTimeout(id);
+      __activeTimeouts.clear();
+      __activeIntervals.clear();
+      __activeImmediates.clear();
+      __stdinWaiters.clear();
+      __activeReadlines.clear();
       self.postMessage({ type: "done", exitCode: Number(code) || 0 });
     }
 
     function __askStdin(promptText) {
       return new Promise((resolve) => {
         const id = "stdin_" + (__stdinSeq++);
-        __pendingAsync++;
         __stdinWaiters.set(id, (line) => {
-          __pendingAsync = Math.max(0, __pendingAsync - 1);
+          __stdinWaiters.delete(id);
           resolve(line);
+          __scheduleExitCheck();
         });
         self.postMessage({ type: "prompt", id: id, prompt: String(promptText || "") });
       });
@@ -435,24 +525,104 @@ class NodeRunner(private val context: Context) {
           },
           readFile: (p, opts, cb) => {
             if (typeof opts === "function") { cb = opts; opts = "utf8"; }
-            queueMicrotask(() => {
-              try { cb(null, fsShim.readFileSync(p, opts)); } catch (e) { cb(e); }
-            });
+            const token = Symbol("fs_readFile");
+            __activeFsOps.add(token);
+            __origSetTimeout(() => {
+              let val, err = null;
+              try { val = fsShim.readFileSync(p, opts); } catch (e) { err = e; }
+              __activeFsOps.delete(token);
+              try {
+                if (cb) cb(err, val);
+                else if (err) throw err;
+              } catch (cbErr) {
+                __reportUserError(cbErr);
+                __exit(1);
+                return;
+              } finally {
+                __scheduleExitCheck();
+              }
+            }, 0);
           },
           writeFile: (p, d, cb) => {
-            queueMicrotask(() => {
-              try { fsShim.writeFileSync(p, d); if (cb) cb(null); } catch (e) { if (cb) cb(e); }
-            });
+            const token = Symbol("fs_writeFile");
+            __activeFsOps.add(token);
+            __origSetTimeout(() => {
+              let err = null;
+              try { fsShim.writeFileSync(p, d); } catch (e) { err = e; }
+              __activeFsOps.delete(token);
+              try {
+                if (cb) cb(err);
+                else if (err) throw err;
+              } catch (cbErr) {
+                __reportUserError(cbErr);
+                __exit(1);
+                return;
+              } finally {
+                __scheduleExitCheck();
+              }
+            }, 0);
+          },
+          appendFile: (p, d, cb) => {
+            const token = Symbol("fs_appendFile");
+            __activeFsOps.add(token);
+            __origSetTimeout(() => {
+              let err = null;
+              try { fsShim.appendFileSync(p, d); } catch (e) { err = e; }
+              __activeFsOps.delete(token);
+              try {
+                if (cb) cb(err);
+                else if (err) throw err;
+              } catch (cbErr) {
+                __reportUserError(cbErr);
+                __exit(1);
+                return;
+              } finally {
+                __scheduleExitCheck();
+              }
+            }, 0);
+          },
+          readdir: (p, cb) => {
+            const token = Symbol("fs_readdir");
+            __activeFsOps.add(token);
+            __origSetTimeout(() => {
+              let val, err = null;
+              try { val = fsShim.readdirSync(p); } catch (e) { err = e; }
+              __activeFsOps.delete(token);
+              try {
+                if (cb) cb(err, val);
+                else if (err) throw err;
+              } catch (cbErr) {
+                __reportUserError(cbErr);
+                __exit(1);
+                return;
+              } finally {
+                __scheduleExitCheck();
+              }
+            }, 0);
           },
         };
+        function __trackFsPromise(exec) {
+          const token = Symbol("fs_promise");
+          __activeFsOps.add(token);
+          return new Promise((resolve, reject) => {
+            __origSetTimeout(() => {
+              let val, err = null;
+              try { val = exec(); } catch (e) { err = e; }
+              __activeFsOps.delete(token);
+              if (err) reject(err);
+              else resolve(val);
+              __scheduleExitCheck();
+            }, 0);
+          });
+        }
         const fsPromises = {
-          readFile: async (p, opts = "utf8") => fsShim.readFileSync(p, opts),
-          writeFile: async (p, d) => fsShim.writeFileSync(p, d),
-          appendFile: async (p, d) => fsShim.appendFileSync(p, d),
-          readdir: async (p) => fsShim.readdirSync(p),
-          mkdir: async (p) => fsShim.mkdirSync(p),
-          unlink: async (p) => fsShim.unlinkSync(p),
-          stat: async (p) => fsShim.statSync(p),
+          readFile: (p, opts = "utf8") => __trackFsPromise(() => fsShim.readFileSync(p, opts)),
+          writeFile: (p, d) => __trackFsPromise(() => fsShim.writeFileSync(p, d)),
+          appendFile: (p, d) => __trackFsPromise(() => fsShim.appendFileSync(p, d)),
+          readdir: (p) => __trackFsPromise(() => fsShim.readdirSync(p)),
+          mkdir: (p) => __trackFsPromise(() => fsShim.mkdirSync(p)),
+          unlink: (p) => __trackFsPromise(() => fsShim.unlinkSync(p)),
+          stat: (p) => __trackFsPromise(() => fsShim.statSync(p)),
         };
         fsShim.promises = fsPromises;
 
@@ -460,6 +630,33 @@ class NodeRunner(private val context: Context) {
           createInterface: () => {
             const emitter = new EventEmitter();
             let closed = false;
+            const syncReadlineRef = () => {
+              const hasLineListeners = !closed && (
+                ((emitter._ev.get("line") || []).length > 0) ||
+                ((emitter._ev.get("SIGINT") || []).length > 0)
+              );
+              if (hasLineListeners) __activeReadlines.add(emitter);
+              else __activeReadlines.delete(emitter);
+              __scheduleExitCheck();
+            };
+            const origOn = emitter.on.bind(emitter);
+            const origOff = emitter.off.bind(emitter);
+            emitter.on = (e, fn) => {
+              origOn(e, fn);
+              syncReadlineRef();
+              return emitter;
+            };
+            emitter.off = (e, fn) => {
+              origOff(e, fn);
+              syncReadlineRef();
+              return emitter;
+            };
+            emitter.removeAllListeners = (e) => {
+              if (e) emitter._ev.delete(e);
+              else emitter._ev.clear();
+              syncReadlineRef();
+              return emitter;
+            };
             emitter.question = (promptText, cb) => {
               return __askStdin(promptText).then((answer) => {
                 if (cb) cb(answer);
@@ -475,7 +672,9 @@ class NodeRunner(private val context: Context) {
             emitter.close = () => {
               if (!closed) {
                 closed = true;
+                __activeReadlines.delete(emitter);
                 emitter.emit("close");
+                __scheduleExitCheck();
               }
             };
             return emitter;
@@ -619,18 +818,180 @@ class NodeRunner(private val context: Context) {
           }),
         };
 
-        const nativeFetch = self.fetch.bind(self);
-        self.fetch = async (input, init) => {
-          try {
-            return await nativeFetch(input, init);
-          } catch (err) {
-            const msg = String(err && err.message ? err.message : err);
-            if (msg.includes("Failed to fetch") || msg.includes("CORS") || err instanceof TypeError) {
-              __emitLog("WARN", ["Browser sandbox blocked this request (CORS). Run it in the Terminal with real Node, or use the PTY server."], "", false);
+        function __attachTimerRefControls(id, activeSet) {
+          if (id && (typeof id === "object" || typeof id === "function") && typeof id.unref === "function") {
+            const origUnref = id.unref.bind(id);
+            const origRef = typeof id.ref === "function" ? id.ref.bind(id) : null;
+            id.unref = function() {
+              activeSet.delete(id);
+              __scheduleExitCheck();
+              return origUnref();
+            };
+            if (origRef) {
+              id.ref = function() {
+                if (!__exited) activeSet.add(id);
+                return origRef();
+              };
             }
-            throw err;
           }
+          return id;
+        }
+
+        function __wrappedSetTimeout(fn, delay, ...args) {
+          if (__exited) return 0;
+          let fired = false;
+          let id = null;
+          id = __origSetTimeout(() => {
+            fired = true;
+            __activeTimeouts.delete(id);
+            if (__exited) return;
+            try {
+              if (typeof fn === "function") fn(...args);
+            } catch (err) {
+              __reportUserError(err);
+              __exit(1);
+              return;
+            } finally {
+              __scheduleExitCheck();
+            }
+          }, Number(delay) || 0);
+          if (!fired && !__exited) {
+            __activeTimeouts.add(id);
+            __attachTimerRefControls(id, __activeTimeouts);
+          }
+          return id;
+        }
+
+        function __wrappedClearTimeout(id) {
+          if (id != null) {
+            __activeTimeouts.delete(id);
+            __origClearTimeout(id);
+          }
+          __scheduleExitCheck();
+        }
+
+        function __wrappedSetInterval(fn, delay, ...args) {
+          if (__exited) return 0;
+          const id = __origSetInterval(() => {
+            if (__exited) return;
+            try {
+              if (typeof fn === "function") fn(...args);
+            } catch (err) {
+              __activeIntervals.delete(id);
+              __origClearInterval(id);
+              __reportUserError(err);
+              __exit(1);
+            }
+          }, Number(delay) || 0);
+          if (!__exited) {
+            __activeIntervals.add(id);
+            __attachTimerRefControls(id, __activeIntervals);
+          }
+          return id;
+        }
+
+        function __wrappedClearInterval(id) {
+          if (id != null) {
+            __activeIntervals.delete(id);
+            __origClearInterval(id);
+          }
+          __scheduleExitCheck();
+        }
+
+        function __wrappedSetImmediate(fn, ...args) {
+          if (__exited) return 0;
+          let fired = false;
+          let id = null;
+          id = __origSetTimeout(() => {
+            fired = true;
+            __activeImmediates.delete(id);
+            if (__exited) return;
+            try {
+              if (typeof fn === "function") fn(...args);
+            } catch (err) {
+              __reportUserError(err);
+              __exit(1);
+              return;
+            } finally {
+              __scheduleExitCheck();
+            }
+          }, 0);
+          if (!fired && !__exited) __activeImmediates.add(id);
+          return id;
+        }
+
+        function __wrappedClearImmediate(id) {
+          if (id != null) {
+            __activeImmediates.delete(id);
+            __origClearTimeout(id);
+          }
+          __scheduleExitCheck();
+        }
+
+        const __wrappedFetch = (input, init) => {
+          if (!__origFetch) {
+            return Promise.reject(new Error("fetch is not available in this environment"));
+          }
+          const token = Symbol("fetch");
+          __activeFetches.add(token);
+          let p;
+          try {
+            p = Promise.resolve(__origFetch(input, init));
+          } catch (syncErr) {
+            __activeFetches.delete(token);
+            __scheduleExitCheck();
+            return Promise.reject(syncErr);
+          }
+          return p.then(
+            (res) => {
+              __activeFetches.delete(token);
+              __scheduleExitCheck();
+              return res;
+            },
+            (err) => {
+              __activeFetches.delete(token);
+              __scheduleExitCheck();
+              const msg = String(err && err.message ? err.message : err);
+              if (msg === "Failed to fetch" || msg.includes("CORS")) {
+                __emitLog("WARN", ["Browser sandbox blocked this request (CORS or offline). Run in Terminal with real Node or PTY server."], "", false);
+              }
+              throw err;
+            }
+          );
         };
+
+        self.setTimeout = __wrappedSetTimeout;
+        self.clearTimeout = __wrappedClearTimeout;
+        self.setInterval = __wrappedSetInterval;
+        self.clearInterval = __wrappedClearInterval;
+        self.setImmediate = __wrappedSetImmediate;
+        self.clearImmediate = __wrappedClearImmediate;
+        self.fetch = __wrappedFetch;
+
+        if (__origXHR) {
+          self.XMLHttpRequest = class TrackedXMLHttpRequest extends __origXHR {
+            send(...args) {
+              const token = Symbol("xhr");
+              let cleaned = false;
+              const done = () => {
+                if (cleaned) return;
+                cleaned = true;
+                __activeXhrs.delete(token);
+                __scheduleExitCheck();
+              };
+              __activeXhrs.add(token);
+              this.addEventListener("loadend", done, { once: true });
+              this.addEventListener("error", done, { once: true });
+              this.addEventListener("abort", done, { once: true });
+              try {
+                return super.send(...args);
+              } catch (err) {
+                done();
+                throw err;
+              }
+            }
+          };
+        }
 
         const __builtins = {
           readline: readlineShim,
@@ -646,7 +1007,18 @@ class NodeRunner(private val context: Context) {
           url: { URL, URLSearchParams, fileURLToPath: (u) => String(u).replace(/^file:\/\//, ""), pathToFileURL: (p) => new URL("file://" + p) },
           crypto: cryptoShim,
           buffer: { Buffer: BufferShim },
-          timers: { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate: (fn, ...a) => setTimeout(fn, 0, ...a), clearImmediate: clearTimeout },
+          timers: {
+            setTimeout: __wrappedSetTimeout,
+            clearTimeout: __wrappedClearTimeout,
+            setInterval: __wrappedSetInterval,
+            clearInterval: __wrappedClearInterval,
+            setImmediate: __wrappedSetImmediate,
+            clearImmediate: __wrappedClearImmediate,
+          },
+          "timers/promises": {
+            setTimeout: (ms, val) => new Promise((res) => __wrappedSetTimeout(() => res(val), ms)),
+            setImmediate: (val) => new Promise((res) => __wrappedSetImmediate(() => res(val))),
+          },
           process: processShim,
         };
 
@@ -702,20 +1074,44 @@ class NodeRunner(private val context: Context) {
               return mod.exports;
             }
             const transformed = __transformEsmToCjs(__vfs[found]);
-            const fn = new Function("exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "console", transformed);
-            fn(mod.exports, (s) => __titanRequire(s, found), mod, "/" + found, "/" + pathShim.dirname(found), processShim, BufferShim, console);
+            const fn = new Function(
+              "exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "console",
+              "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "fetch",
+              transformed
+            );
+            fn(
+              mod.exports, (s) => __titanRequire(s, found), mod, "/" + found, "/" + pathShim.dirname(found), processShim, BufferShim, console,
+              __wrappedSetTimeout, __wrappedClearTimeout, __wrappedSetInterval, __wrappedClearInterval, __wrappedSetImmediate, __wrappedClearImmediate, __wrappedFetch
+            );
             return mod.exports;
           }
           throw new Error("Module '" + specifier + "' is not available in the in-app runner. Use Terminal (real Node) instead.");
         }
 
+        self.addEventListener("unhandledrejection", (ev) => {
+          if (__exited) return;
+          if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+          const reason = ev && "reason" in ev ? ev.reason : ev;
+          __reportUserError(reason);
+          __exit(1);
+        });
+        self.addEventListener("error", (ev) => {
+          if (__exited) return;
+          if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+          const err = (ev && ev.error) || (ev && ev.message) || "Uncaught worker error";
+          __reportUserError(err);
+          __exit(1);
+        });
+
         (async () => {
+          __entryRunning = true;
           try {
             const transformed = __transformEsmToCjs(__activePayload.code || "");
             const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
             const entryMod = { exports: {} };
             const fn = new AsyncFunction(
               "exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "console", "global",
+              "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "fetch",
               transformed
             );
             await fn(
@@ -727,19 +1123,20 @@ class NodeRunner(private val context: Context) {
               processShim,
               BufferShim,
               console,
-              self
+              self,
+              __wrappedSetTimeout,
+              __wrappedClearTimeout,
+              __wrappedSetInterval,
+              __wrappedClearInterval,
+              __wrappedSetImmediate,
+              __wrappedClearImmediate,
+              __wrappedFetch
             );
-            const checkDone = () => {
-              if (__exited) return;
-              if (__pendingAsync === 0) __exit(0);
-              else setTimeout(checkDone, 80);
-            };
-            setTimeout(checkDone, 20);
+            __entryRunning = false;
+            __scheduleExitCheck();
           } catch (userErr) {
-            const loc = __extractLocation(userErr && userErr.stack ? userErr.stack : "", __activePayload.entryFile);
-            const stack = __rewriteStack(userErr && userErr.stack ? userErr.stack : String(userErr), __activePayload.entryFile);
-            const msg = userErr && userErr.message ? userErr.message : String(userErr);
-            __emitLog("ERROR", ["[user code] " + loc + " -> " + msg], stack, false);
+            __entryRunning = false;
+            __reportUserError(userErr);
             __exit(1);
           }
         })();
