@@ -1,0 +1,416 @@
+package com.example.terminal
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Splitscreen
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.settings.TitanSettings
+import com.example.ui.theme.TitanTheme
+import com.example.ui.theme.toFontFamily
+
+data class TerminalSession(
+  val id: String,
+  val title: String,
+  val backend: TerminalBackend,
+  val buffer: AnsiTerminalBuffer = AnsiTerminalBuffer(maxScrollback = 5000),
+)
+
+@Composable
+fun TerminalPanelView(
+  sessions: List<TerminalSession>,
+  activeSessionId: String?,
+  splitEnabled: Boolean,
+  settings: TitanSettings,
+  onSelectSession: (String) -> Unit,
+  onNewSession: () -> Unit,
+  onCloseSession: (String) -> Unit,
+  onToggleSplit: () -> Unit,
+  onReconnect: (String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val tokens = TitanTheme.tokens
+  val clipboard = LocalClipboardManager.current
+  val haptics = LocalHapticFeedback.current
+  var terminalFontSize by remember(settings.fontSizeSp) { mutableFloatStateOf((settings.fontSizeSp - 1).coerceIn(10, 22).toFloat()) }
+  var ctrlActive by remember { mutableStateOf(false) }
+  var altActive by remember { mutableStateOf(false) }
+
+  val activeSession = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
+  val secondarySession = if (splitEnabled && sessions.size > 1) {
+    sessions.firstOrNull { it.id != activeSession?.id }
+  } else null
+
+  Column(modifier = modifier.fillMaxSize().background(tokens.bgPanel)) {
+    // Terminal tab & action header
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(38.dp)
+        .background(tokens.bgSidebar)
+        .padding(horizontal = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        sessions.forEach { session ->
+          val isSelected = session.id == activeSession?.id
+          val connState by session.backend.status.collectAsState()
+          val dotColor = when (connState) {
+            TerminalConnectionState.CONNECTED -> tokens.ansiBrightGreen
+            TerminalConnectionState.CONNECTING -> tokens.warning
+            TerminalConnectionState.ERROR -> tokens.error
+            TerminalConnectionState.DISCONNECTED -> tokens.fgMuted
+          }
+          Row(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(4.dp))
+              .background(if (isSelected) tokens.bgPanel else tokens.bgTabInactive)
+              .border(1.dp, if (isSelected) tokens.accent else tokens.border, RoundedCornerShape(4.dp))
+              .clickable { onSelectSession(session.id) }
+              .padding(horizontal = 8.dp, vertical = 4.dp)
+              .testTag("terminal_tab_${session.title}"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+            Text(session.title, color = if (isSelected) tokens.fgActive else tokens.fgMuted, fontSize = 11.sp)
+            if (sessions.size > 1) {
+              Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Kill ${session.title}",
+                tint = tokens.fgMuted,
+                modifier = Modifier
+                  .size(13.dp)
+                  .clickable { onCloseSession(session.id) },
+              )
+            }
+          }
+        }
+      }
+
+      IconButton(onClick = onNewSession, modifier = Modifier.testTag("terminal_new")) {
+        Icon(Icons.Filled.Add, contentDescription = "New terminal", tint = tokens.fg, modifier = Modifier.size(18.dp))
+      }
+      IconButton(onClick = onToggleSplit, modifier = Modifier.testTag("terminal_split")) {
+        Icon(
+          Icons.Filled.Splitscreen,
+          contentDescription = "Split terminal",
+          tint = if (splitEnabled) tokens.accent else tokens.fgMuted,
+          modifier = Modifier.size(17.dp),
+        )
+      }
+      if (activeSession != null) {
+        IconButton(onClick = { onReconnect(activeSession.id) }, modifier = Modifier.testTag("terminal_reconnect")) {
+          Icon(Icons.Filled.Refresh, contentDescription = "Reconnect terminal", tint = tokens.fg, modifier = Modifier.size(17.dp))
+        }
+        IconButton(onClick = { activeSession.buffer.clear() }, modifier = Modifier.testTag("terminal_clear")) {
+          Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear terminal", tint = tokens.fg, modifier = Modifier.size(17.dp))
+        }
+        IconButton(
+          onClick = { clipboard.setText(AnnotatedString(activeSession.buffer.toPlainText())) },
+          modifier = Modifier.testTag("terminal_copy"),
+        ) {
+          Icon(Icons.Filled.ContentCopy, contentDescription = "Copy terminal output", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
+        }
+        IconButton(
+          onClick = {
+            val clip = clipboard.getText()?.text ?: return@IconButton
+            activeSession.backend.write(clip)
+          },
+          modifier = Modifier.testTag("terminal_paste"),
+        ) {
+          Icon(Icons.Filled.ContentPaste, contentDescription = "Paste into terminal", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
+        }
+      }
+    }
+
+    HorizontalDivider(color = tokens.border, thickness = 1.dp)
+
+    // Terminal Viewport(s) with pinch-zoom
+    Box(
+      modifier = Modifier
+        .weight(1f)
+        .fillMaxWidth()
+        .pointerInput(Unit) {
+          detectTransformGestures { _, _, zoom, _ ->
+            if (zoom != 1f) {
+              terminalFontSize = (terminalFontSize * zoom).coerceIn(9f, 24f)
+            }
+          }
+        },
+    ) {
+      if (activeSession == null) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          Text("No terminal session", color = tokens.fgMuted, fontSize = 13.sp)
+        }
+      } else if (secondarySession != null) {
+        Row(modifier = Modifier.fillMaxSize()) {
+          TerminalPaneCanvas(
+            session = activeSession,
+            fontSizeSp = terminalFontSize,
+            settings = settings,
+            modifier = Modifier.weight(1f).fillMaxHeight(),
+          )
+          Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(tokens.border))
+          TerminalPaneCanvas(
+            session = secondarySession,
+            fontSizeSp = terminalFontSize,
+            settings = settings,
+            modifier = Modifier.weight(1f).fillMaxHeight(),
+          )
+        }
+      } else {
+        TerminalPaneCanvas(
+          session = activeSession,
+          fontSizeSp = terminalFontSize,
+          settings = settings,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+    }
+
+    HorizontalDivider(color = tokens.border, thickness = 1.dp)
+
+    // Extra-Keys Row (Esc, Tab, Ctrl, Alt, Arrows, |, ~, /, -)
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(tokens.bgSidebar)
+        .horizontalScroll(rememberScrollState())
+        .padding(horizontal = 6.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      ExtraKeyButton("Esc", active = false) {
+        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        activeSession?.backend?.write("\u001b")
+      }
+      ExtraKeyButton("Tab", active = false) {
+        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        activeSession?.backend?.write("\t")
+      }
+      ExtraKeyButton("Ctrl", active = ctrlActive) {
+        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        ctrlActive = !ctrlActive
+      }
+      ExtraKeyButton("Alt", active = altActive) {
+        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        altActive = !altActive
+      }
+      listOf(
+        "↑" to "\u001b[A",
+        "↓" to "\u001b[B",
+        "←" to "\u001b[D",
+        "→" to "\u001b[C",
+        "|" to "|",
+        "~" to "~",
+        "/" to "/",
+        "-" to "-",
+      ).forEach { (label, seq) ->
+        ExtraKeyButton(label, active = false) {
+          if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          activeSession?.backend?.write(seq)
+        }
+      }
+    }
+
+    // Command Input Bar
+    if (activeSession != null) {
+      var inputText by remember(activeSession.id) { mutableStateOf("") }
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(tokens.bgEditor)
+          .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text("$", color = tokens.ansiBrightGreen, fontFamily = settings.fontFamily.toFontFamily(), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(modifier = Modifier.weight(1f)) {
+          if (inputText.isEmpty()) {
+            Text(
+              text = if (ctrlActive) "Ctrl+<key> active (e.g. c, d, l)" else "Type shell command and press Send",
+              color = tokens.fgMuted,
+              fontSize = 12.sp,
+            )
+          }
+          BasicTextField(
+            value = inputText,
+            onValueChange = { next ->
+              if (ctrlActive && next.length == 1) {
+                val ch = next[0].uppercaseChar()
+                if (ch in 'A'..'Z') {
+                  val ctrlChar = (ch.code - 'A'.code + 1).toChar().toString()
+                  activeSession.backend.write(ctrlChar)
+                  ctrlActive = false
+                  inputText = ""
+                  return@BasicTextField
+                }
+              }
+              if (altActive && next.length == 1) {
+                activeSession.backend.write("\u001b${next}")
+                altActive = false
+                inputText = ""
+                return@BasicTextField
+              }
+              inputText = next
+            },
+            singleLine = true,
+            cursorBrush = SolidColor(tokens.accent),
+            textStyle = TextStyle(
+              color = tokens.fg,
+              fontFamily = settings.fontFamily.toFontFamily(),
+              fontSize = 13.sp,
+            ),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(
+              onSend = {
+                activeSession.backend.write(inputText + "\r")
+                inputText = ""
+              }
+            ),
+            modifier = Modifier.fillMaxWidth().testTag("terminal_input"),
+          )
+        }
+        IconButton(
+          onClick = {
+            activeSession.backend.write(inputText + "\r")
+            inputText = ""
+          },
+          modifier = Modifier.testTag("terminal_send"),
+        ) {
+          Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send command", tint = tokens.accent, modifier = Modifier.size(18.dp))
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TerminalPaneCanvas(
+  session: TerminalSession,
+  fontSizeSp: Float,
+  settings: TitanSettings,
+  modifier: Modifier = Modifier,
+) {
+  val tokens = TitanTheme.tokens
+  val scrollState = rememberScrollState()
+  var renderTick by remember(session.id) { mutableIntStateOf(0) }
+
+  LaunchedEffect(session.id) {
+    session.backend.outputFlow.collect { chunk ->
+      session.buffer.append(chunk)
+      renderTick++
+    }
+  }
+
+  LaunchedEffect(renderTick) {
+    scrollState.scrollTo(scrollState.maxValue)
+  }
+
+  val renderedText = remember(renderTick, tokens) {
+    session.buffer.toAnnotatedString(tokens)
+  }
+
+  SelectionContainer {
+    Box(
+      modifier = modifier
+        .background(tokens.bgPanel)
+        .verticalScroll(scrollState)
+        .padding(8.dp),
+    ) {
+      Text(
+        text = renderedText,
+        fontFamily = settings.fontFamily.toFontFamily(),
+        fontSize = fontSizeSp.sp,
+        lineHeight = (fontSizeSp * 1.35f).sp,
+        color = tokens.fg,
+      )
+    }
+  }
+}
+
+@Composable
+private fun ExtraKeyButton(label: String, active: Boolean, onClick: () -> Unit) {
+  val tokens = TitanTheme.tokens
+  Box(
+    modifier = Modifier
+      .minimumInteractiveComponentSize()
+      .clip(RoundedCornerShape(4.dp))
+      .background(if (active) tokens.accent else tokens.bgInput)
+      .border(1.dp, if (active) tokens.accent else tokens.border, RoundedCornerShape(4.dp))
+      .clickable(onClick = onClick)
+      .padding(horizontal = 10.dp, vertical = 6.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = label,
+      color = if (active) tokens.fgStatusBar else tokens.fg,
+      fontSize = 12.sp,
+      fontWeight = FontWeight.Medium,
+    )
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "titancode-pty-server",
+  "version": "0.1.0",
+  "description": "WebSocket PTY terminal server for TitanCode Android IDE",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "node-pty": "^1.0.0",
+    "ws": "^8.18.0"
+  }
+}

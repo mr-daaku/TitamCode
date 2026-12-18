@@ -1,0 +1,6 @@
+{
+  "name": "TitanCode",
+  "description": "VS Code-inspired mobile code editor with syntax highlighting, explorer, command palette, and real PTY terminal",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
