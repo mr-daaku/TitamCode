@@ -2,6 +2,8 @@ package com.example.editor
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -36,7 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -44,8 +47,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.fs.CodeLanguage
 import com.example.fs.EditorTab
+import com.example.fs.FileTypeCatalog
 import com.example.ui.theme.TitanDesignTokens
 import com.example.ui.theme.TitanTheme
 
@@ -54,11 +57,13 @@ import com.example.ui.theme.TitanTheme
 fun EditorTabsAndBreadcrumbs(
   tabs: List<EditorTab>,
   activePath: String?,
+  projectName: String = "workspace",
   onSelectTab: (String) -> Unit,
   onCloseTab: (String) -> Unit,
   onCloseOthers: (String) -> Unit,
   onCloseSaved: () -> Unit,
   onBreadcrumbClick: () -> Unit,
+  onToggleMaskEnv: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
@@ -93,10 +98,10 @@ fun EditorTabsAndBreadcrumbs(
                 Spacer(modifier = Modifier.height(2.dp))
               }
               Row(
-                modifier = Modifier.padding(start = 12.dp, end = 4.dp),
+                modifier = Modifier.padding(start = 10.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
               ) {
-                LanguageBadge(tab.language, tokens)
+                FileIconBadge(tab.name, tokens)
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                   text = tab.name,
@@ -175,34 +180,69 @@ fun EditorTabsAndBreadcrumbs(
         }
       }
 
-      // Breadcrumbs under tabs
+      // Breadcrumbs + Dotenv reveal toggle
       val activeTab = tabs.firstOrNull { it.path == activePath }
       if (activeTab != null) {
-        val segments = listOf("workspace") + activeTab.path.split('/').filter { it.isNotEmpty() }
+        val segments = listOf(projectName) + activeTab.path.split('/').filter { it.isNotEmpty() }
         Row(
           modifier = Modifier
             .fillMaxWidth()
             .background(tokens.bgEditor)
-            .minimumInteractiveComponentSize()
-            .combinedClickable(onClick = onBreadcrumbClick)
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .horizontalScroll(rememberScrollState()),
+            .padding(horizontal = 10.dp, vertical = 2.dp),
           verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          segments.forEachIndexed { idx, segment ->
-            if (idx > 0) {
-              Icon(
-                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = null,
-                tint = tokens.fgMuted,
-                modifier = Modifier.size(14.dp),
+          Row(
+            modifier = Modifier
+              .weight(1f)
+              .minimumInteractiveComponentSize()
+              .combinedClickable(onClick = onBreadcrumbClick)
+              .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            segments.forEachIndexed { idx, segment ->
+              if (idx > 0) {
+                Icon(
+                  imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                  contentDescription = null,
+                  tint = tokens.fgMuted,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
+              Text(
+                text = segment,
+                color = if (idx == segments.lastIndex) tokens.fg else tokens.fgMuted,
+                fontSize = 11.sp,
               )
             }
-            Text(
-              text = segment,
-              color = if (idx == segments.lastIndex) tokens.fg else tokens.fgMuted,
-              fontSize = 11.sp,
-            )
+          }
+
+          if (activeTab.isDotenv) {
+            Row(
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(4.dp))
+                .background(tokens.bgInput)
+                .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
+                .clickable { onToggleMaskEnv(activeTab.path) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .testTag("dotenv_mask_toggle"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Icon(
+                imageVector = if (activeTab.maskEnvValues) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                contentDescription = if (activeTab.maskEnvValues) "Reveal env values" else "Mask env values",
+                tint = tokens.warning,
+                modifier = Modifier.size(14.dp),
+              )
+              Text(
+                text = if (activeTab.maskEnvValues) "Masked" else "Visible",
+                color = tokens.fg,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+              )
+            }
           }
         }
       }
@@ -212,28 +252,20 @@ fun EditorTabsAndBreadcrumbs(
 }
 
 @Composable
-fun LanguageBadge(language: CodeLanguage, tokens: TitanDesignTokens) {
-  val color = when (language) {
-    CodeLanguage.JAVASCRIPT -> Color(0xFFF7DF1E)
-    CodeLanguage.TYPESCRIPT -> tokens.info
-    CodeLanguage.KOTLIN -> Color(0xFFA97BFF)
-    CodeLanguage.PYTHON -> Color(0xFF4B8BBE)
-    CodeLanguage.HTML -> Color(0xFFE34C26)
-    CodeLanguage.CSS -> Color(0xFF264DE4)
-    CodeLanguage.JSON -> tokens.warning
-    CodeLanguage.MARKDOWN -> tokens.tokType
-    CodeLanguage.SHELL -> tokens.gitAdded
-    CodeLanguage.PLAIN -> tokens.fgMuted
-  }
-  Box(
+fun FileIconBadge(fileName: String, tokens: TitanDesignTokens) {
+  val meta = remember(fileName) { FileTypeCatalog.resolveFile(fileName) }
+  Row(
     modifier = Modifier
       .clip(RoundedCornerShape(3.dp))
-      .background(color.copy(alpha = 0.16f))
+      .background(meta.color.copy(alpha = 0.16f))
       .padding(horizontal = 4.dp, vertical = 1.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
   ) {
+    Text(text = meta.emoji, fontSize = 10.sp)
     Text(
-      text = language.badge,
-      color = color,
+      text = meta.badge,
+      color = meta.color,
       fontSize = 9.sp,
       fontWeight = FontWeight.Bold,
     )

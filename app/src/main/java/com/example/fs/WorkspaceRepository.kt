@@ -12,205 +12,55 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+class ExistingEntryException(val name: String, val suggestion: String) :
+  IllegalStateException("'$name' already exists in this folder.")
+
 class WorkspaceRepository(private val context: Context) {
 
-  val workspaceRoot: File = File(context.filesDir, "titancode_workspace")
-  private val baselineDir: File = File(context.filesDir, "titancode_baseline")
+  @Volatile
+  var workspaceRoot: File = File(context.filesDir, "titancode_workspace")
+    private set
 
-  suspend fun ensureSeededWorkspace() = withContext(Dispatchers.IO) {
-    if (!workspaceRoot.exists()) {
-      workspaceRoot.mkdirs()
-    }
-    if (workspaceRoot.listFiles().isNullOrEmpty()) {
-      seedDefaultFiles(workspaceRoot)
-      syncBaselineFromWorkspace()
-    } else if (!baselineDir.exists()) {
-      syncBaselineFromWorkspace()
-    }
+  @Volatile
+  private var baselineDir: File = File(context.filesDir, "titancode_baseline")
+
+  fun bindProjectRoot(projectDir: File, baselineSnapshotDir: File) {
+    workspaceRoot = projectDir
+    baselineDir = baselineSnapshotDir
+    if (!workspaceRoot.exists()) workspaceRoot.mkdirs()
   }
 
-  private fun seedDefaultFiles(root: File) {
-    writeSeed(
-      root,
-      "index.html",
-      """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TitanCode Starter</title>
-  <link rel="stylesheet" href="src/styles.css" />
-</head>
-<body>
-  <main class="card">
-    <span class="badge">TitanCode v0.1.0</span>
-    <h1>Hello from Mobile IDE</h1>
-    <p id="status">Tap Run to preview HTML or execute JavaScript.</p>
-    <button id="btn">Run Counter: 0</button>
-  </main>
-  <script src="src/app.js"></script>
-</body>
-</html>
-""",
-    )
-    writeSeed(
-      root,
-      "src/app.js",
-      """// TitanCode JavaScript Demo
-const appName = "TitanCode";
-let clicks = 0;
-
-function formatGreeting(name, count) {
-  return `${'$'}{name} active — clicks: ${'$'}{count}`;
-}
-
-function initDemo() {
-  const numbers = [1, 2, 3, 5, 8, 13];
-  const doubled = numbers.map((n) => n * 2);
-  console.log("Fibonacci x2:", doubled.join(", "));
-  console.log(formatGreeting(appName, clicks));
-
-  if (typeof document !== "undefined") {
-    const btn = document.getElementById("btn");
-    const status = document.getElementById("status");
-    if (btn && status) {
-      btn.addEventListener("click", () => {
-        clicks += 1;
-        btn.textContent = `Run Counter: ${'$'}{clicks}`;
-        status.textContent = formatGreeting(appName, clicks);
-      });
-    }
-  }
-}
-
-initDemo();
-""",
-    )
-    writeSeed(
-      root,
-      "src/styles.css",
-      """/* TitanCode Dark+ Inspired Card Styles */
-:root {
-  --accent: #007acc;
-  --bg: #1e1e1e;
-  --surface: #252526;
-  --text: #d4d4d4;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  background: var(--bg);
-  color: var(--text);
-  font-family: system-ui, -apple-system, sans-serif;
-}
-
-.card {
-  width: min(88vw, 420px);
-  padding: 24px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid #3c3c3c;
-}
-
-.badge {
-  display: inline-block;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--accent);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-button {
-  margin-top: 12px;
-  padding: 10px 16px;
-  border: none;
-  border-radius: 6px;
-  background: var(--accent);
-  color: #ffffff;
-  font-weight: 600;
-}
-""",
-    )
-    writeSeed(
-      root,
-      "scripts/hello.py",
-      """# TitanCode Python Sample
-from dataclasses import dataclass
-
-
-@dataclass
-class WorkspaceStats:
-    name: str
-    files: int
-    ready: bool = True
-
-
-def summarize(stats: WorkspaceStats) -> str:
-    # TODO: wire remote terminal python execution
-    status = "READY" if stats.ready else "IDLE"
-    return f"[{status}] {stats.name} ({stats.files} files)"
-
-
-if __name__ == "__main__":
-    print(summarize(WorkspaceStats("TitanCode", 6)))
-""",
-    )
-    writeSeed(
-      root,
-      "package.json",
-      """{
-  "name": "titancode-starter",
-  "version": "0.1.0",
-  "private": true,
-  "scripts": {
-    "preview": "open index.html",
-    "start": "node src/app.js"
-  }
-}
-""",
-    )
-    writeSeed(
-      root,
-      "README.md",
-      """# TitanCode Workspace
-
-Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
-
-## Quick Tips
-- Tap the **Explorer** icon to create, rename, duplicate, or import/export ZIP archives.
-- Open the **Command Palette** (`⌘P` icon) to jump between files, commands, and symbols.
-- Drag the **Bottom Panel** up to use the **Terminal** (PTY WebSocket or Local `/system/bin/sh`).
-- Tap **Run** in the top bar to preview `index.html` or run `src/app.js` directly.
-""",
-    )
-  }
-
-  private fun writeSeed(root: File, relativePath: String, content: String) {
-    val target = File(root, relativePath)
-    target.parentFile?.mkdirs()
-    target.writeText(content)
+  /**
+   * Preserves baseline snapshot if one exists, without auto-creating any files in blank projects.
+   */
+  suspend fun ensureWorkspaceDirsOnly() = withContext(Dispatchers.IO) {
+    if (!workspaceRoot.exists()) workspaceRoot.mkdirs()
   }
 
   fun syncBaselineFromWorkspace() {
     baselineDir.deleteRecursively()
     baselineDir.mkdirs()
-    workspaceRoot.copyRecursively(baselineDir, overwrite = true)
+    if (workspaceRoot.exists()) {
+      workspaceRoot.copyRecursively(baselineDir, overwrite = true)
+    }
   }
 
-  suspend fun listAllNodes(): List<FsNode> = withContext(Dispatchers.IO) {
+  suspend fun listAllNodes(scmStatusMap: Map<String, String> = emptyMap()): List<FsNode> = withContext(Dispatchers.IO) {
     if (!workspaceRoot.exists()) return@withContext emptyList()
+    val ignoreRules = parseGitIgnore(File(workspaceRoot, ".gitignore"))
     val result = mutableListOf<FsNode>()
+
+    fun naturalCompare(a: File, b: File): Int {
+      if (a.isDirectory != b.isDirectory) return if (a.isDirectory) -1 else 1
+      return compareNaturalStrings(a.name, b.name)
+    }
+
     fun walk(dir: File, depth: Int) {
-      val children = dir.listFiles()?.sortedWith(
-        compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })
-      ) ?: return
+      val children = dir.listFiles()?.sortedWith(::naturalCompare) ?: return
       for (file in children) {
+        if (file.name == ".titan_git_meta") continue
         val rel = file.relativeTo(workspaceRoot).path.replace(File.separatorChar, '/')
+        val ignored = isIgnoredByRules(rel, file.isDirectory, ignoreRules)
         result.add(
           FsNode(
             path = rel,
@@ -219,6 +69,8 @@ Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
             sizeBytes = if (file.isDirectory) 0L else file.length(),
             lastModified = file.lastModified(),
             depth = depth,
+            gitStatus = scmStatusMap[rel],
+            isGitIgnored = ignored,
           )
         )
         if (file.isDirectory) {
@@ -257,46 +109,95 @@ Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
     target.writeText(content)
   }
 
-  suspend fun createFile(parentDirPath: String, fileName: String): FsNode = withContext(Dispatchers.IO) {
-    val cleanName = fileName.trim().trim('/')
-    require(cleanName.isNotEmpty()) { "File name cannot be empty" }
+  fun siblingNames(parentDirPath: String): Set<String> {
+    val parent = if (parentDirPath.isBlank()) workspaceRoot else resolveSafe(parentDirPath)
+    return parent.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+  }
+
+  suspend fun createFile(parentDirPath: String, fileName: String, overwrite: Boolean = false): FsNode = withContext(Dispatchers.IO) {
+    val cleanName = fileName.trim()
+    val siblings = siblingNames(parentDirPath)
+    if (!overwrite) {
+      when (val check = NameValidator.validateUniqueEntryInFolder(cleanName, siblings)) {
+        is ValidationResult.Invalid -> {
+          if (cleanName in siblings) {
+            throw ExistingEntryException(cleanName, check.suggestion ?: NameValidator.makeCopyName(cleanName, siblings))
+          }
+          throw IllegalArgumentException(check.reason)
+        }
+        ValidationResult.Valid -> Unit
+      }
+    } else {
+      when (val base = NameValidator.validateEntryName(cleanName)) {
+        is ValidationResult.Invalid -> throw IllegalArgumentException(base.reason)
+        ValidationResult.Valid -> Unit
+      }
+    }
     val rel = if (parentDirPath.isBlank()) cleanName else "$parentDirPath/$cleanName"
     val target = resolveSafe(rel)
+    if (overwrite && target.exists() && target.isDirectory) {
+      target.deleteRecursively()
+    }
     target.parentFile?.mkdirs()
-    if (!target.exists()) target.writeText("")
+    target.writeText("")
     FsNode(rel, target.name, false, target.length(), target.lastModified())
   }
 
-  suspend fun createFolder(parentDirPath: String, folderName: String): FsNode = withContext(Dispatchers.IO) {
-    val cleanName = folderName.trim().trim('/')
-    require(cleanName.isNotEmpty()) { "Folder name cannot be empty" }
+  suspend fun createFolder(parentDirPath: String, folderName: String, overwrite: Boolean = false): FsNode = withContext(Dispatchers.IO) {
+    val cleanName = folderName.trim()
+    val siblings = siblingNames(parentDirPath)
+    if (!overwrite) {
+      when (val check = NameValidator.validateUniqueEntryInFolder(cleanName, siblings)) {
+        is ValidationResult.Invalid -> {
+          if (cleanName in siblings) {
+            throw ExistingEntryException(cleanName, check.suggestion ?: NameValidator.makeCopyName(cleanName, siblings))
+          }
+          throw IllegalArgumentException(check.reason)
+        }
+        ValidationResult.Valid -> Unit
+      }
+    } else {
+      when (val base = NameValidator.validateEntryName(cleanName)) {
+        is ValidationResult.Invalid -> throw IllegalArgumentException(base.reason)
+        ValidationResult.Valid -> Unit
+      }
+    }
     val rel = if (parentDirPath.isBlank()) cleanName else "$parentDirPath/$cleanName"
     val target = resolveSafe(rel)
+    if (overwrite && target.exists() && target.isFile) {
+      target.delete()
+    }
     target.mkdirs()
     FsNode(rel, target.name, true, 0L, target.lastModified())
   }
 
   suspend fun rename(relativePath: String, newName: String): String = withContext(Dispatchers.IO) {
-    val cleanName = newName.trim().trim('/')
-    require(cleanName.isNotEmpty() && !cleanName.contains('/')) { "Invalid name" }
+    val cleanName = newName.trim()
     val src = resolveSafe(relativePath)
-    val dst = File(src.parentFile ?: workspaceRoot, cleanName)
-    src.renameTo(dst)
+    val parentDir = src.parentFile ?: workspaceRoot
+    val siblings = parentDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+    when (val check = NameValidator.validateUniqueEntryInFolder(cleanName, siblings, ignoreName = src.name)) {
+      is ValidationResult.Invalid -> {
+        if (cleanName in siblings && cleanName != src.name) {
+          throw ExistingEntryException(cleanName, check.suggestion ?: NameValidator.makeCopyName(cleanName, siblings))
+        }
+        throw IllegalArgumentException(check.reason)
+      }
+      ValidationResult.Valid -> Unit
+    }
+    val dst = File(parentDir, cleanName)
+    if (!src.renameTo(dst)) {
+      throw IllegalStateException("Could not rename '${src.name}' to '$cleanName'")
+    }
     dst.relativeTo(workspaceRoot).path.replace(File.separatorChar, '/')
   }
 
   suspend fun duplicate(relativePath: String): FsNode = withContext(Dispatchers.IO) {
     val src = resolveSafe(relativePath)
-    val base = src.nameWithoutExtension
-    val ext = src.extension
-    var idx = 1
-    var candidate: File
-    do {
-      val suffix = if (idx == 1) "_copy" else "_copy$idx"
-      val newName = if (ext.isEmpty()) "$base$suffix" else "$base$suffix.$ext"
-      candidate = File(src.parentFile ?: workspaceRoot, newName)
-      idx++
-    } while (candidate.exists())
+    val parent = src.parentFile ?: workspaceRoot
+    val siblings = parent.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+    val newName = NameValidator.makeCopyName(src.name, siblings)
+    val candidate = File(parent, newName)
     if (src.isDirectory) {
       src.copyRecursively(candidate, overwrite = false)
     } else {
@@ -306,6 +207,37 @@ Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
     FsNode(rel, candidate.name, candidate.isDirectory, candidate.length(), candidate.lastModified())
   }
 
+  suspend fun copyIntoFolder(sourcePath: String, targetFolderPath: String, resolution: ConflictResolution = ConflictResolution.KEEP_BOTH): FsNode? =
+    withContext(Dispatchers.IO) {
+      val src = resolveSafe(sourcePath)
+      val targetDir = if (targetFolderPath.isBlank()) workspaceRoot else resolveSafe(targetFolderPath)
+      if (!targetDir.exists()) targetDir.mkdirs()
+      val siblings = targetDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+      val dstName = if (src.name in siblings) {
+        when (resolution) {
+          ConflictResolution.SKIP -> return@withContext null
+          ConflictResolution.REPLACE -> src.name
+          ConflictResolution.KEEP_BOTH -> NameValidator.makeCopyName(src.name, siblings)
+        }
+      } else {
+        src.name
+      }
+      val dst = File(targetDir, dstName)
+      if (dst.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
+        throw IllegalArgumentException("Cannot copy folder into itself.")
+      }
+      if (resolution == ConflictResolution.REPLACE && dst.exists()) {
+        dst.deleteRecursively()
+      }
+      if (src.isDirectory) {
+        src.copyRecursively(dst, overwrite = true)
+      } else {
+        src.copyTo(dst, overwrite = true)
+      }
+      val rel = dst.relativeTo(workspaceRoot).path.replace(File.separatorChar, '/')
+      FsNode(rel, dst.name, dst.isDirectory, dst.length(), dst.lastModified())
+    }
+
   suspend fun delete(relativePath: String) = withContext(Dispatchers.IO) {
     val target = resolveSafe(relativePath)
     if (target.exists()) {
@@ -313,44 +245,94 @@ Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
     }
   }
 
-  suspend fun move(sourcePath: String, targetFolderPath: String): String = withContext(Dispatchers.IO) {
+  suspend fun move(
+    sourcePath: String,
+    targetFolderPath: String,
+    resolution: ConflictResolution? = null,
+  ): String = withContext(Dispatchers.IO) {
     val src = resolveSafe(sourcePath)
     val targetDir = if (targetFolderPath.isBlank()) workspaceRoot else resolveSafe(targetFolderPath)
     if (!targetDir.exists()) targetDir.mkdirs()
-    val dst = File(targetDir, src.name)
-    if (src.canonicalPath != dst.canonicalPath && !dst.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
-      if (src.isDirectory) {
-        src.copyRecursively(dst, overwrite = true)
-        src.deleteRecursively()
-      } else {
-        src.copyTo(dst, overwrite = true)
-        src.delete()
+    if (src.parentFile?.canonicalPath == targetDir.canonicalPath) {
+      return@withContext src.relativeTo(workspaceRoot).path.replace(File.separatorChar, '/')
+    }
+    val siblings = targetDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+    val destName = if (src.name in siblings) {
+      when (resolution) {
+        null -> throw ExistingEntryException(src.name, NameValidator.makeCopyName(src.name, siblings))
+        ConflictResolution.SKIP -> return@withContext sourcePath
+        ConflictResolution.REPLACE -> src.name
+        ConflictResolution.KEEP_BOTH -> NameValidator.makeCopyName(src.name, siblings)
       }
+    } else {
+      src.name
+    }
+    val dst = File(targetDir, destName)
+    if (dst.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
+      throw IllegalArgumentException("Cannot move a folder into itself.")
+    }
+    if (dst.exists()) dst.deleteRecursively()
+    if (src.isDirectory) {
+      src.copyRecursively(dst, overwrite = true)
+      src.deleteRecursively()
+    } else {
+      src.copyTo(dst, overwrite = true)
+      src.delete()
     }
     dst.relativeTo(workspaceRoot).path.replace(File.separatorChar, '/')
   }
 
-  suspend fun importZip(uri: Uri): Int = withContext(Dispatchers.IO) {
+  suspend fun importZipIntoCurrentWorkspace(
+    uri: Uri,
+    conflictResolution: ConflictResolution = ConflictResolution.KEEP_BOTH,
+  ): Int = withContext(Dispatchers.IO) {
     var count = 0
-    val rootCanonical = workspaceRoot.canonicalPath
+    val entries = mutableListOf<Pair<String, ByteArray?>>()
+    var totalSize = 0L
+    val limitBytes = 100L * 1024L * 1024L
     context.contentResolver.openInputStream(uri)?.use { input ->
       ZipInputStream(BufferedInputStream(input)).use { zis ->
         var entry: ZipEntry? = zis.nextEntry
         while (entry != null) {
-          val outFile = File(workspaceRoot, entry.name)
-          val canonical = outFile.canonicalPath
-          if (canonical.startsWith(rootCanonical + File.separator)) {
-            if (entry.isDirectory) {
-              outFile.mkdirs()
-            } else {
-              outFile.parentFile?.mkdirs()
-              outFile.outputStream().use { out -> zis.copyTo(out) }
-              count++
-            }
+          val rawName = entry.name.replace('\\', '/').trimStart('/')
+          if (rawName.contains("../") || rawName == ".." || rawName.startsWith("/")) {
+            throw SecurityException("Blocked unsafe ZIP path: ${entry.name}")
+          }
+          if (!entry.isDirectory && rawName.isNotEmpty()) {
+            val bytes = zis.readBytes()
+            totalSize += bytes.size
+            require(totalSize <= limitBytes) { "ZIP exceeds 100 MB safety limit." }
+            entries.add(rawName to bytes)
           }
           zis.closeEntry()
           entry = zis.nextEntry
         }
+      }
+    }
+
+    val stripped = stripSingleTopFolder(entries)
+    for ((relPath, bytes) in stripped) {
+      val outFile = resolveSafe(relPath)
+      if (outFile.exists()) {
+        when (conflictResolution) {
+          ConflictResolution.SKIP -> continue
+          ConflictResolution.REPLACE -> outFile.deleteRecursively()
+          ConflictResolution.KEEP_BOTH -> {
+            val parent = outFile.parentFile ?: workspaceRoot
+            val siblings = parent.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+            val copyName = NameValidator.makeCopyName(outFile.name, siblings)
+            val altFile = File(parent, copyName)
+            altFile.parentFile?.mkdirs()
+            if (bytes != null) altFile.writeBytes(bytes)
+            count++
+            continue
+          }
+        }
+      }
+      outFile.parentFile?.mkdirs()
+      if (bytes != null) {
+        outFile.writeBytes(bytes)
+        count++
       }
     }
     count
@@ -363,6 +345,7 @@ Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
         workspaceRoot.walkTopDown().forEach { file ->
           if (file == workspaceRoot) return@forEach
           val rel = file.relativeTo(workspaceRoot).path.replace(File.separatorChar, '/')
+          if (rel.startsWith(".titan_git_meta")) return@forEach
           if (file.isDirectory) {
             zos.putNextEntry(ZipEntry("$rel/"))
             zos.closeEntry()
@@ -435,5 +418,73 @@ Welcome to **TitanCode**, a VS Code-inspired code editor for Android.
       "Path escapes workspace: $relativePath"
     }
     return candidate
+  }
+
+  companion object {
+    fun stripSingleTopFolder(entries: List<Pair<String, ByteArray?>>): List<Pair<String, ByteArray?>> {
+      val nonEmpty = entries.filter { it.first.isNotBlank() && !it.first.startsWith("__MACOSX/") }
+      if (nonEmpty.isEmpty()) return nonEmpty
+      val firstSegments = nonEmpty.map { it.first.substringBefore('/') }.toSet()
+      val allNested = nonEmpty.all { '/' in it.first }
+      return if (firstSegments.size == 1 && allNested) {
+        val prefix = firstSegments.first() + "/"
+        nonEmpty.map { (path, bytes) -> path.removePrefix(prefix) to bytes }
+      } else {
+        nonEmpty
+      }
+    }
+
+    fun compareNaturalStrings(a: String, b: String): Int {
+      var i = 0
+      var j = 0
+      while (i < a.length && j < b.length) {
+        val ca = a[i]
+        val cb = b[j]
+        if (ca.isDigit() && cb.isDigit()) {
+          val sa = i
+          while (i < a.length && a[i].isDigit()) i++
+          val sb = j
+          while (j < b.length && b[j].isDigit()) j++
+          val na = a.substring(sa, i).toBigIntegerOrNull()
+          val nb = b.substring(sb, j).toBigIntegerOrNull()
+          if (na != null && nb != null && na != nb) return na.compareTo(nb)
+        } else {
+          val cmp = ca.lowercaseChar().compareTo(cb.lowercaseChar())
+          if (cmp != 0) return cmp
+          i++
+          j++
+        }
+      }
+      return a.length.compareTo(b.length)
+    }
+
+    private fun parseGitIgnore(file: File): List<String> {
+      if (!file.exists() || !file.isFile) return emptyList()
+      return runCatching {
+        file.readLines()
+          .map { it.trim() }
+          .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("!") }
+      }.getOrDefault(emptyList())
+    }
+
+    private fun isIgnoredByRules(relPath: String, isDir: Boolean, rules: List<String>): Boolean {
+      if (rules.isEmpty()) return false
+      val name = relPath.substringAfterLast('/')
+      for (rule in rules) {
+        val cleanRule = rule.trimEnd('/')
+        if (rule.endsWith("/") && isDir && (relPath == cleanRule || name == cleanRule || relPath.startsWith("$cleanRule/"))) {
+          return true
+        }
+        if (!cleanRule.contains('/') && !cleanRule.contains('*') && (name == cleanRule || relPath.split('/').any { it == cleanRule })) {
+          return true
+        }
+        if (cleanRule.contains('*')) {
+          val regex = Regex("^" + Regex.escape(cleanRule).replace("\\*", ".*") + "$")
+          if (regex.matches(name) || regex.matches(relPath)) return true
+        }
+        if (relPath == cleanRule || relPath.startsWith("$cleanRule/")) return true
+      }
+      return false
+    }
   }
 }

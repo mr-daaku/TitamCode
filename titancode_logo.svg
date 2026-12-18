@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#007ACC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#1E1E1E"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#3C3C3C" stroke-width="6"/>
+  <!-- Left curly brace { -->
+  <path d="M168 128 C134 128, 126 146, 126 178 L126 226 C126 244, 114 252, 98 256 C114 260, 126 268, 126 286 L126 334 C126 366, 134 384, 168 384"
+        fill="none" stroke="url(#accentGrad)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Center lowercase monospace t -->
+  <path d="M236 160 L236 334 C236 360, 252 372, 278 372 L292 372 M194 218 L286 218"
+        fill="none" stroke="#EEEDF0" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Colon : dots -->
+  <circle cx="328" cy="242" r="17" fill="#ECD53F"/>
+  <circle cx="328" cy="316" r="17" fill="#ECD53F"/>
+  <!-- Right curly brace } -->
+  <path d="M358 128 C392 128, 400 146, 400 178 L400 226 C400 244, 412 252, 428 256 C412 260, 400 268, 400 286 L400 334 C400 366, 392 384, 358 384"
+        fill="none" stroke="url(#accentGrad)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

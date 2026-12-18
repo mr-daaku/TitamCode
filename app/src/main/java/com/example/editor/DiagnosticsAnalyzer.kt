@@ -40,7 +40,7 @@ object DiagnosticsAnalyzer {
     }
 
     // 2. Bracket balance check (outside strings/comments simplified)
-    if (language in setOf(CodeLanguage.JAVASCRIPT, CodeLanguage.TYPESCRIPT, CodeLanguage.KOTLIN, CodeLanguage.CSS, CodeLanguage.JSON)) {
+    if (language in setOf(CodeLanguage.JAVASCRIPT, CodeLanguage.TYPESCRIPT, CodeLanguage.REACT_JSX, CodeLanguage.REACT_TSX, CodeLanguage.KOTLIN, CodeLanguage.CSS, CodeLanguage.JSON)) {
       val stack = ArrayDeque<Triple<Char, Int, Int>>()
       var line = 1
       var col = 1

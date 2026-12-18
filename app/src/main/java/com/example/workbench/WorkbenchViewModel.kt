@@ -8,13 +8,26 @@ import com.example.BuildConfig
 import com.example.editor.DiagnosticItem
 import com.example.editor.DiagnosticSeverity
 import com.example.editor.DiagnosticsAnalyzer
+import com.example.editor.DocumentSymbol
+import com.example.editor.SymbolExtractor
 import com.example.editor.SyntaxHighlighter
 import com.example.editor.lineToOffset
+import com.example.explorer.TreeClipboardItem
 import com.example.fs.CodeLanguage
+import com.example.fs.ConflictResolution
 import com.example.fs.EditorTab
 import com.example.fs.FsNode
 import com.example.fs.WorkspaceRepository
+import com.example.projects.ProjectMeta
+import com.example.projects.ProjectRepository
+import com.example.projects.ProjectSortOrder
+import com.example.projects.ProjectSummary
+import com.example.projects.ProjectTemplate
+import com.example.run.LanguagePackInfo
+import com.example.run.LanguagePackManager
+import com.example.run.LanguagePackRunner
 import com.example.run.NodeRunner
+import com.example.run.PackTier
 import com.example.run.RunnerEvent
 import com.example.settings.RunMode
 import com.example.settings.SettingsRepository
@@ -26,6 +39,8 @@ import com.example.terminal.TerminalBackend
 import com.example.terminal.TerminalConnectionState
 import com.example.terminal.TerminalSession
 import com.example.terminal.TermuxBridgeBackend
+import com.example.terminal.TitanShellBackend
+import com.example.terminal.TitanShellHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,21 +48,34 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+enum class AppScreen {
+  DESKTOP,
+  WORKSPACE,
+}
+
+enum class WorkspaceMainTab(val label: String) {
+  CODEBASE("Codebase"),
+  TERMINAL("Terminal"),
+}
 
 enum class ActivityTab(val label: String) {
   EXPLORER("Explorer"),
   SEARCH("Search"),
   SCM("Source Control"),
   RUN("Run & Debug"),
-  EXTENSIONS("Extensions"),
+  EXTENSIONS("Languages"),
   SETTINGS("Settings"),
 }
 
@@ -86,17 +114,30 @@ data class OutputLogEntry(
   val level: String,
   val message: String,
   val stack: String? = null,
+  val isInternalError: Boolean = false,
 )
 
 data class WorkbenchUiState(
+  val currentScreen: AppScreen = AppScreen.DESKTOP,
+  val projects: List<ProjectSummary> = emptyList(),
+  val activeProject: ProjectMeta? = null,
+  val projectSortOrder: ProjectSortOrder = ProjectSortOrder.LAST_OPENED,
+  val desktopGridLayout: Boolean = true,
+  val desktopImportProgress: Pair<Float, String>? = null,
+  val globalSettingsOpen: Boolean = false,
+  val workspaceMainTab: WorkspaceMainTab = WorkspaceMainTab.CODEBASE,
   val nodes: List<FsNode> = emptyList(),
+  val expandedDirs: Set<String> = emptySet(),
+  val expandedOutlineFiles: Set<String> = emptySet(),
+  val fileOutlines: Map<String, List<DocumentSymbol>> = emptyMap(),
+  val treeClipboard: TreeClipboardItem? = null,
   val tabs: List<EditorTab> = emptyList(),
   val activeTabPath: String? = null,
   val activeSidebarTab: ActivityTab = ActivityTab.EXPLORER,
   val drawerOpen: Boolean = false,
   val desktopSidebarVisible: Boolean = true,
   val bottomPanelOpen: Boolean = false,
-  val bottomPanelTab: BottomPanelTab = BottomPanelTab.TERMINAL,
+  val bottomPanelTab: BottomPanelTab = BottomPanelTab.OUTPUT,
   val bottomPanelFraction: Float = 0.42f,
   val findVisible: Boolean = false,
   val findShowReplace: Boolean = false,
@@ -113,7 +154,7 @@ data class WorkbenchUiState(
   val outputLogs: List<OutputLogEntry> = emptyList(),
   val outputAutoScroll: Boolean = true,
   val isRunningScript: Boolean = false,
-  val pendingStdinPrompt: Pair<String, String>? = null, // requestId to prompt
+  val pendingStdinPrompt: Pair<String, String>? = null,
   val lastExitCode: Int? = null,
   val searchResults: List<SearchFileResult> = emptyList(),
   val scmChanges: List<ScmFileChange> = emptyList(),
@@ -127,6 +168,9 @@ data class WorkbenchUiState(
   val htmlPreviewVisible: Boolean = false,
   val htmlPreviewTitle: String = "Preview",
   val htmlPreviewContent: String = "",
+  val languagePacks: List<LanguagePackInfo> = emptyList(),
+  val packsStorageBytes: Long = 0L,
+  val installPackPrompt: Pair<LanguagePackInfo, String>? = null,
   val statusToast: String? = null,
 ) {
   val activeTab: EditorTab?
@@ -141,7 +185,10 @@ data class WorkbenchUiState(
 
 class WorkbenchViewModel(application: Application) : AndroidViewModel(application) {
 
+  val projectRepo = ProjectRepository(application)
   val workspaceRepo = WorkspaceRepository(application)
+  val languagePackManager = LanguagePackManager(application)
+  private val languagePackRunner = LanguagePackRunner(application)
   private val settingsRepo = SettingsRepository(application)
   private val nodeRunner = NodeRunner(application)
 
@@ -159,12 +206,18 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   init {
     viewModelScope.launch {
-      workspaceRepo.ensureSeededWorkspace()
-      val initialSettings = settingsRepo.settingsFlow.first()
-      refreshWorkspaceTree()
-      openFile("src/app.js", closeDrawer = false)
-      createTerminalSession(initialSettings)
-      appendOutput("INFO", "TitanCode v${BuildConfig.TITAN_VERSION} workspace ready")
+      projectRepo.ensureInitialized()
+      refreshProjectsList()
+    }
+    viewModelScope.launch {
+      languagePackManager.packs.collectLatest { packs ->
+        _uiState.update {
+          it.copy(
+            languagePacks = packs,
+            packsStorageBytes = languagePackManager.totalStorageBytes(),
+          )
+        }
+      }
     }
   }
 
@@ -174,23 +227,257 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun refreshWorkspaceTree() {
+  fun setGlobalSettingsOpen(open: Boolean) {
+    _uiState.update { it.copy(globalSettingsOpen = open) }
+  }
+
+  // --- Desktop & Multi-Project Management ---
+
+  fun refreshProjectsList() {
     viewModelScope.launch {
-      val nodes = workspaceRepo.listAllNodes()
-      _uiState.update { it.copy(nodes = nodes) }
-      refreshDiagnosticsAndScm(nodes)
+      val list = projectRepo.listSummaries(_uiState.value.projectSortOrder)
+      _uiState.update { it.copy(projects = list) }
     }
   }
 
-  private fun refreshDiagnosticsAndScm(nodes: List<FsNode>) {
+  fun setProjectSortOrder(order: ProjectSortOrder) {
+    _uiState.update { it.copy(projectSortOrder = order) }
+    refreshProjectsList()
+  }
+
+  fun toggleDesktopLayout() {
+    _uiState.update { it.copy(desktopGridLayout = !it.desktopGridLayout) }
+  }
+
+  fun createBlankOrTemplateProject(
+    name: String,
+    template: ProjectTemplate,
+    emoji: String,
+    colorHex: Long,
+  ) {
+    viewModelScope.launch {
+      runCatching {
+        projectRepo.createTemplateProject(name, template, emoji, colorHex)
+      }.onSuccess { meta ->
+        refreshProjectsList()
+        openProject(meta.id)
+      }.onFailure { err ->
+        showToast("Create failed: ${err.message}")
+      }
+    }
+  }
+
+  fun importZipAsNewProject(uri: Uri) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(desktopImportProgress = 0.05f to "Reading ZIP archive...") }
+      runCatching {
+        projectRepo.importZipAsProject(uri) { pct ->
+          _uiState.update { it.copy(desktopImportProgress = pct to "Importing ZIP (${(pct * 100).toInt()}%)...") }
+        }
+      }.onSuccess { report ->
+        _uiState.update { it.copy(desktopImportProgress = null) }
+        refreshProjectsList()
+        openProject(report.project.id)
+        showToast("Imported '${report.project.name}' (${report.importedCount} files)")
+      }.onFailure { err ->
+        _uiState.update { it.copy(desktopImportProgress = null) }
+        showToast("ZIP import failed: ${err.message}")
+      }
+    }
+  }
+
+  fun cloneGitUrlAsProject(url: String, customName: String?) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(desktopImportProgress = 0.1f to "Cloning repository...") }
+      runCatching {
+        projectRepo.cloneGitUrlAsProject(url, customName) { pct, msg ->
+          _uiState.update { it.copy(desktopImportProgress = pct to msg) }
+        }
+      }.onSuccess { meta ->
+        _uiState.update { it.copy(desktopImportProgress = null) }
+        refreshProjectsList()
+        openProject(meta.id)
+        showToast("Cloned '${meta.name}'")
+      }.onFailure { err ->
+        _uiState.update { it.copy(desktopImportProgress = null) }
+        showToast("Clone failed: ${err.message}")
+      }
+    }
+  }
+
+  fun renameProject(projectId: String, newName: String) {
+    viewModelScope.launch {
+      runCatching { projectRepo.renameProject(projectId, newName) }
+        .onSuccess { updated ->
+          _uiState.update { st ->
+            st.copy(activeProject = if (st.activeProject?.id == projectId) updated else st.activeProject)
+          }
+          refreshProjectsList()
+          showToast("Renamed to ${updated.name}")
+        }
+        .onFailure { err -> showToast("Rename failed: ${err.message}") }
+    }
+  }
+
+  fun duplicateProject(projectId: String) {
+    viewModelScope.launch {
+      runCatching { projectRepo.duplicateProject(projectId) }
+        .onSuccess { copy ->
+          refreshProjectsList()
+          showToast("Duplicated as ${copy.name}")
+        }
+        .onFailure { showToast("Duplicate failed: ${it.message}") }
+    }
+  }
+
+  fun exportProjectZip(projectId: String, uri: Uri) {
+    viewModelScope.launch {
+      runCatching { projectRepo.exportProjectZip(projectId, uri) }
+        .onSuccess { count -> showToast("Exported $count file(s) to ZIP") }
+        .onFailure { showToast("Export failed: ${it.message}") }
+    }
+  }
+
+  fun updateProjectIconColor(projectId: String, emoji: String, colorHex: Long) {
+    viewModelScope.launch {
+      val updated = projectRepo.updateProjectMeta(projectId) {
+        it.copy(iconEmoji = emoji, colorHex = colorHex)
+      }
+      if (updated != null && _uiState.value.activeProject?.id == projectId) {
+        _uiState.update { it.copy(activeProject = updated) }
+      }
+      refreshProjectsList()
+    }
+  }
+
+  fun deleteProject(projectId: String) {
+    viewModelScope.launch {
+      projectRepo.deleteProject(projectId)
+      if (_uiState.value.activeProject?.id == projectId) {
+        returnToDesktop()
+      } else {
+        refreshProjectsList()
+      }
+      showToast("Project deleted")
+    }
+  }
+
+  fun updateProjectEnvVars(newEnvVars: Map<String, String>) {
+    val activeId = _uiState.value.activeProject?.id ?: return
+    viewModelScope.launch {
+      val updated = projectRepo.updateProjectMeta(activeId) { it.copy(envVars = newEnvVars) }
+      if (updated != null) {
+        _uiState.update { it.copy(activeProject = updated) }
+      }
+    }
+  }
+
+  fun openProject(projectId: String) {
+    viewModelScope.launch {
+      val meta = projectRepo.markOpened(projectId) ?: projectRepo.getProjectMeta(projectId) ?: return@launch
+      workspaceRepo.bindProjectRoot(projectRepo.projectDir(meta.id), projectRepo.baselineDir(meta.id))
+      workspaceRepo.ensureWorkspaceDirsOnly()
+      disposeAllTerminals()
+
+      val currentSettings = settings.value
+      _uiState.update {
+        it.copy(
+          currentScreen = AppScreen.WORKSPACE,
+          activeProject = meta,
+          workspaceMainTab = WorkspaceMainTab.CODEBASE,
+          tabs = emptyList(),
+          activeTabPath = null,
+          nodes = emptyList(),
+          expandedDirs = meta.expandedDirs,
+          expandedOutlineFiles = emptySet(),
+          fileOutlines = emptyMap(),
+          treeClipboard = null,
+          drawerOpen = false,
+          bottomPanelOpen = false,
+          findVisible = false,
+          commandPaletteOpen = false,
+          goToLineOpen = false,
+          htmlPreviewVisible = false,
+          diagnostics = emptyList(),
+          scmChanges = emptyList(),
+          stagedPaths = emptySet(),
+          commitHistory = emptyList(),
+          gitBranch = meta.gitBranch,
+          terminalSessions = emptyList(),
+          activeTerminalId = null,
+          outputLogs = emptyList(),
+          lastExitCode = null,
+        )
+      }
+
+      val nodes = workspaceRepo.listAllNodes()
+      _uiState.update { it.copy(nodes = nodes) }
+      refreshDiagnosticsScmAndOutlines(nodes)
+
+      // Open an existing starter file ONLY if the project already has files (Blank projects stay 0 files)
+      val starterCandidates = listOf("index.mjs", "src/app.js", "index.html", "main.py", "README.md")
+      val firstFile = starterCandidates.firstOrNull { cand -> nodes.any { !it.isDirectory && it.path == cand } }
+        ?: nodes.firstOrNull { !it.isDirectory }?.path
+      if (firstFile != null) {
+        openFile(firstFile, closeDrawer = false)
+      }
+
+      createTerminalSession(currentSettings)
+      appendOutput("INFO", "Opened '${meta.name}' (${nodes.count { !it.isDirectory }} file(s))")
+    }
+  }
+
+  fun returnToDesktop() {
+    viewModelScope.launch {
+      _uiState.value.tabs.filter { it.isDirty }.forEach { tab ->
+        workspaceRepo.writeFile(tab.path, tab.content)
+      }
+      _uiState.update {
+        it.copy(
+          currentScreen = AppScreen.DESKTOP,
+          drawerOpen = false,
+          bottomPanelOpen = false,
+          commandPaletteOpen = false,
+          goToLineOpen = false,
+          htmlPreviewVisible = false,
+        )
+      }
+      refreshProjectsList()
+    }
+  }
+
+  fun setWorkspaceMainTab(tab: WorkspaceMainTab) {
+    _uiState.update { it.copy(workspaceMainTab = tab) }
+  }
+
+  // --- Workspace Explorer & Tree State ---
+
+  fun refreshWorkspaceTree() {
+    viewModelScope.launch {
+      val statusMap = _uiState.value.scmChanges.associate { it.path to it.status }
+      val nodes = workspaceRepo.listAllNodes(statusMap)
+      _uiState.update { it.copy(nodes = nodes) }
+      refreshDiagnosticsScmAndOutlines(nodes)
+    }
+  }
+
+  private fun refreshDiagnosticsScmAndOutlines(nodes: List<FsNode>) {
     viewModelScope.launch(Dispatchers.IO) {
       val allDiagnostics = mutableListOf<DiagnosticItem>()
       val changes = mutableListOf<ScmFileChange>()
+      val outlines = mutableMapOf<String, List<DocumentSymbol>>()
       val openTabsByPath = _uiState.value.tabs.associateBy { it.path }
 
-      for (node in nodes.filter { !it.isDirectory }.take(60)) {
+      for (node in nodes.filter { !it.isDirectory }.take(80)) {
         val currentText = openTabsByPath[node.path]?.content ?: workspaceRepo.readFile(node.path)
         allDiagnostics.addAll(DiagnosticsAnalyzer.analyze(node.path, currentText, node.language))
+        val syms = SymbolExtractor.extract(
+          currentText,
+          if (node.fileMeta.isEnvFile) CodeLanguage.DOTENV else node.language,
+        )
+        if (syms.isNotEmpty()) {
+          outlines[node.path] = syms
+        }
         val baseline = workspaceRepo.readBaselineFile(node.path)
         if (baseline == null) {
           changes.add(ScmFileChange(node.path, "A", "", currentText))
@@ -199,14 +486,89 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         }
       }
 
+      val statusByPath = changes.associate { it.path to it.status }
+      val annotatedNodes = nodes.map { node ->
+        if (!node.isDirectory) node.copy(gitStatus = statusByPath[node.path]) else node
+      }
+
       _uiState.update {
         it.copy(
+          nodes = annotatedNodes,
           diagnostics = allDiagnostics,
           scmChanges = changes,
+          fileOutlines = outlines,
         )
       }
     }
   }
+
+  fun toggleDirExpanded(path: String) {
+    val cur = _uiState.value.expandedDirs
+    val next = if (path in cur) cur - path else cur + path
+    updateExpandedDirs(next)
+  }
+
+  fun expandAllDirs() {
+    val allDirs = _uiState.value.nodes.filter { it.isDirectory }.map { it.path }.toSet()
+    updateExpandedDirs(allDirs)
+  }
+
+  fun collapseAllDirs() {
+    updateExpandedDirs(emptySet())
+  }
+
+  fun expandSubtreeDirs(dirPath: String, expand: Boolean) {
+    val cur = _uiState.value.expandedDirs
+    val subDirs = _uiState.value.nodes
+      .filter { it.isDirectory && (it.path == dirPath || it.path.startsWith("$dirPath/")) }
+      .map { it.path }
+      .toSet()
+    val next = if (expand) cur + subDirs else cur - subDirs
+    updateExpandedDirs(next)
+  }
+
+  private fun updateExpandedDirs(next: Set<String>) {
+    _uiState.update { it.copy(expandedDirs = next) }
+    val projId = _uiState.value.activeProject?.id ?: return
+    viewModelScope.launch {
+      projectRepo.updateProjectMeta(projId) { it.copy(expandedDirs = next) }
+    }
+  }
+
+  fun toggleFileOutline(path: String) {
+    _uiState.update { st ->
+      val cur = st.expandedOutlineFiles
+      st.copy(expandedOutlineFiles = if (path in cur) cur - path else cur + path)
+    }
+  }
+
+  fun copyOrCutNode(path: String, isCut: Boolean) {
+    _uiState.update { it.copy(treeClipboard = TreeClipboardItem(path, isCut)) }
+    showToast("${if (isCut) "Cut" else "Copied"} ${path.substringAfterLast('/')}")
+  }
+
+  fun pasteIntoFolder(targetFolder: String, resolution: ConflictResolution) {
+    val clip = _uiState.value.treeClipboard ?: return
+    viewModelScope.launch {
+      runCatching {
+        if (clip.isCut) {
+          val newPath = workspaceRepo.move(clip.path, targetFolder, resolution)
+          _uiState.update { it.copy(treeClipboard = null) }
+          newPath
+        } else {
+          workspaceRepo.copyIntoFolder(clip.path, targetFolder, resolution)?.path
+        }
+      }.onSuccess { resultPath ->
+        if (targetFolder.isNotBlank()) {
+          updateExpandedDirs(_uiState.value.expandedDirs + targetFolder)
+        }
+        refreshWorkspaceTree()
+        if (resultPath != null) showToast("Pasted ${resultPath.substringAfterLast('/')}")
+      }.onFailure { showToast("Paste failed: ${it.message}") }
+    }
+  }
+
+  // --- Editor & Tabs ---
 
   fun openFile(path: String, targetLine: Int? = null, closeDrawer: Boolean = true) {
     viewModelScope.launch {
@@ -216,9 +578,12 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         val offset = targetLine?.let { lineToOffset(existing.content, it) } ?: existing.cursorIndex
         _uiState.update { state ->
           state.copy(
+            workspaceMainTab = WorkspaceMainTab.CODEBASE,
             activeTabPath = cleanPath,
             drawerOpen = if (closeDrawer) false else state.drawerOpen,
-            tabs = state.tabs.map { if (it.path == cleanPath && targetLine != null) it.copy(cursorIndex = offset, selectionEnd = offset) else it },
+            tabs = state.tabs.map {
+              if (it.path == cleanPath && targetLine != null) it.copy(cursorIndex = offset, selectionEnd = offset) else it
+            },
             scrollToLineRequest = targetLine?.let { it to System.nanoTime() },
           )
         }
@@ -238,6 +603,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
       )
       _uiState.update { state ->
         state.copy(
+          workspaceMainTab = WorkspaceMainTab.CODEBASE,
           tabs = state.tabs + newTab,
           activeTabPath = cleanPath,
           drawerOpen = if (closeDrawer) false else state.drawerOpen,
@@ -266,10 +632,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun closeOtherTabs(keepPath: String) {
     _uiState.update { state ->
-      state.copy(
-        tabs = state.tabs.filter { it.path == keepPath },
-        activeTabPath = keepPath,
-      )
+      state.copy(tabs = state.tabs.filter { it.path == keepPath }, activeTabPath = keepPath)
     }
   }
 
@@ -278,6 +641,16 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
       val remaining = state.tabs.filter { it.isDirty }
       val nextActive = if (remaining.any { it.path == state.activeTabPath }) state.activeTabPath else remaining.firstOrNull()?.path
       state.copy(tabs = remaining, activeTabPath = nextActive)
+    }
+  }
+
+  fun toggleMaskEnv(path: String) {
+    _uiState.update { state ->
+      state.copy(
+        tabs = state.tabs.map { tab ->
+          if (tab.path == path) tab.copy(maskEnvValues = !tab.maskEnvValues) else tab
+        }
+      )
     }
   }
 
@@ -325,7 +698,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
           )
         }
       }
-      refreshDiagnosticsAndScm(_uiState.value.nodes)
+      refreshDiagnosticsScmAndOutlines(_uiState.value.nodes)
     }
   }
 
@@ -338,7 +711,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
           tabs = state.tabs.map { if (it.path == tab.path) it.copy(savedContent = tab.content) else it }
         )
       }
-      refreshDiagnosticsAndScm(_uiState.value.nodes)
+      refreshDiagnosticsScmAndOutlines(_uiState.value.nodes)
       showToast("Saved ${tab.name}")
     }
   }
@@ -416,17 +789,25 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun openBottomPanel(tab: BottomPanelTab, fraction: Float? = null) {
-    _uiState.update {
-      it.copy(
-        bottomPanelOpen = true,
-        bottomPanelTab = tab,
-        bottomPanelFraction = fraction ?: it.bottomPanelFraction,
-      )
+    if (tab == BottomPanelTab.TERMINAL) {
+      _uiState.update { it.copy(workspaceMainTab = WorkspaceMainTab.TERMINAL) }
+    } else {
+      _uiState.update {
+        it.copy(
+          workspaceMainTab = WorkspaceMainTab.CODEBASE,
+          bottomPanelOpen = true,
+          bottomPanelTab = tab,
+          bottomPanelFraction = fraction ?: it.bottomPanelFraction,
+        )
+      }
     }
   }
 
-  fun toggleBottomPanel() {
-    _uiState.update { it.copy(bottomPanelOpen = !it.bottomPanelOpen) }
+  fun toggleBottomPanel(preferredTab: BottomPanelTab = BottomPanelTab.OUTPUT) {
+    _uiState.update {
+      if (it.bottomPanelOpen) it.copy(bottomPanelOpen = false)
+      else it.copy(workspaceMainTab = WorkspaceMainTab.CODEBASE, bottomPanelOpen = true, bottomPanelTab = preferredTab)
+    }
   }
 
   fun setBottomPanelFraction(fraction: Float) {
@@ -466,12 +847,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     val nextIdx = (state.activeMatchIndex + delta).mod(matches.size)
     val matchPos = matches[nextIdx].first
     val (line, _) = com.example.editor.offsetToLineCol(tab.content, matchPos)
-    _uiState.update {
-      it.copy(
-        activeMatchIndex = nextIdx,
-        scrollToLineRequest = line to System.nanoTime(),
-      )
-    }
+    _uiState.update { it.copy(activeMatchIndex = nextIdx, scrollToLineRequest = line to System.nanoTime()) }
   }
 
   fun replaceCurrentMatch() {
@@ -529,6 +905,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       runCatching { workspaceRepo.createFile(parentPath, name) }
         .onSuccess { node ->
+          if (parentPath.isNotBlank()) updateExpandedDirs(_uiState.value.expandedDirs + parentPath)
           refreshWorkspaceTree()
           openFile(node.path)
           showToast("Created ${node.name}")
@@ -540,9 +917,11 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   fun createFolder(parentPath: String, name: String) {
     viewModelScope.launch {
       runCatching { workspaceRepo.createFolder(parentPath, name) }
-        .onSuccess {
+        .onSuccess { node ->
+          val nextExp = _uiState.value.expandedDirs + node.path + (if (parentPath.isNotBlank()) setOf(parentPath) else emptySet())
+          updateExpandedDirs(nextExp)
           refreshWorkspaceTree()
-          showToast("Created folder ${it.name}")
+          showToast("Created folder ${node.name}")
         }
         .onFailure { showToast("Error: ${it.message}") }
     }
@@ -592,9 +971,9 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun moveNode(sourcePath: String, targetFolderPath: String) {
+  fun moveNode(sourcePath: String, targetFolderPath: String, resolution: ConflictResolution) {
     viewModelScope.launch {
-      runCatching { workspaceRepo.move(sourcePath, targetFolderPath) }
+      runCatching { workspaceRepo.move(sourcePath, targetFolderPath, resolution) }
         .onSuccess { newPath ->
           _uiState.update { state ->
             state.copy(
@@ -604,6 +983,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
               activeTabPath = if (state.activeTabPath == sourcePath) newPath else state.activeTabPath,
             )
           }
+          if (targetFolderPath.isNotBlank()) updateExpandedDirs(_uiState.value.expandedDirs + targetFolderPath)
           refreshWorkspaceTree()
           showToast("Moved to ${targetFolderPath.ifBlank { "root" }}")
         }
@@ -613,9 +993,12 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun importZip(uri: Uri) {
     viewModelScope.launch {
-      val count = workspaceRepo.importZip(uri)
-      refreshWorkspaceTree()
-      showToast("Imported $count file(s) from ZIP")
+      runCatching { workspaceRepo.importZipIntoCurrentWorkspace(uri) }
+        .onSuccess { count ->
+          refreshWorkspaceTree()
+          showToast("Imported $count file(s) from ZIP")
+        }
+        .onFailure { showToast("ZIP import failed: ${it.message}") }
     }
   }
 
@@ -698,9 +1081,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun stageAll() {
-    _uiState.update { state ->
-      state.copy(stagedPaths = state.scmChanges.map { it.path }.toSet())
-    }
+    _uiState.update { state -> state.copy(stagedPaths = state.scmChanges.map { it.path }.toSet()) }
   }
 
   fun commitStaged(message: String) {
@@ -723,40 +1104,95 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
           commitHistory = listOf(commit) + it.commitHistory,
         )
       }
-      refreshDiagnosticsAndScm(_uiState.value.nodes)
+      refreshDiagnosticsScmAndOutlines(_uiState.value.nodes)
       appendOutput("GIT", "Committed [$cleanMsg] (${commit.id})")
       showToast("Committed ${commit.id}")
     }
   }
 
-  // Run & Debug (Auto Priority: Remote PTY Node vs In-app NodeRunner)
+  // Language Packs
+  fun installLanguagePack(packId: String, autoRunFileAfter: String? = null) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(installPackPrompt = null) }
+      val res = languagePackManager.installPack(packId, settings.value.downloadPacksWifiOnly)
+      res.onSuccess { pack ->
+        showToast("Installed ${pack.name}")
+        if (autoRunFileAfter != null) {
+          val content = _uiState.value.tabs.firstOrNull { it.path == autoRunFileAfter }?.content
+            ?: workspaceRepo.readFile(autoRunFileAfter)
+          val lang = com.example.fs.FileTypeCatalog.resolveFile(autoRunFileAfter).language
+          runPackFileInApp(pack.id, autoRunFileAfter, content, lang)
+        }
+      }.onFailure { err ->
+        showToast(err.message ?: "Pack install failed")
+      }
+    }
+  }
+
+  fun removeLanguagePack(packId: String) {
+    viewModelScope.launch {
+      languagePackManager.removePack(packId)
+      showToast("Removed $packId pack")
+    }
+  }
+
+  fun dismissInstallPackPrompt() {
+    _uiState.update { it.copy(installPackPrompt = null) }
+  }
+
+  // Run & Debug
   fun runActiveOrProject() {
     val active = _uiState.value.activeTab
     val currentSettings = settings.value
     when {
       active != null && active.language == CodeLanguage.HTML -> runHtmlPreview(active.path)
-      active != null && (active.language == CodeLanguage.JAVASCRIPT || active.language == CodeLanguage.TYPESCRIPT) -> {
-        val connectedPty = _uiState.value.terminalSessions.firstOrNull {
-          it.backend is PtyWebSocketBackend && it.backend.status.value == TerminalConnectionState.CONNECTED
-        }
-        val shouldUseTerminal = when (currentSettings.runMode) {
-          RunMode.TERMINAL -> true
-          RunMode.IN_APP -> false
-          RunMode.AUTO -> connectedPty != null
-        }
-        if (shouldUseTerminal && connectedPty != null) {
-          viewModelScope.launch {
-            if (active.isDirty) workspaceRepo.writeFile(active.path, active.content)
-            openBottomPanel(BottomPanelTab.TERMINAL)
-            selectTerminalSession(connectedPty.id)
-            connectedPty.backend.write("node ${active.path}\r")
-          }
+      active != null && (active.language == CodeLanguage.JAVASCRIPT || active.language == CodeLanguage.REACT_JSX) -> {
+        dispatchJsRun(active.path, active.content, stripTs = false, currentSettings)
+      }
+      active != null && (active.language == CodeLanguage.TYPESCRIPT || active.language == CodeLanguage.REACT_TSX) -> {
+        dispatchJsRun(active.path, active.content, stripTs = true, currentSettings)
+      }
+      active != null && active.language in setOf(
+        CodeLanguage.PYTHON, CodeLanguage.SQL, CodeLanguage.LUA, CodeLanguage.RUBY, CodeLanguage.PHP
+      ) -> {
+        val pack = languagePackManager.packForLanguage(active.language)
+        if (pack == null) {
+          showToast("No offline runner available for ${active.language.displayName}")
+        } else if (!pack.installed) {
+          _uiState.update { it.copy(installPackPrompt = pack to active.path) }
         } else {
-          runJsSandbox(active.path, active.content)
+          runPackFileInApp(pack.id, active.path, active.content, active.language)
         }
       }
+      active != null && active.language in setOf(CodeLanguage.CPP, CodeLanguage.JAVA, CodeLanguage.GO, CodeLanguage.RUST) -> {
+        openBottomPanel(BottomPanelTab.OUTPUT)
+        appendOutput("WARN", "${active.language.displayName} requires a Remote PTY server. Configure wss:// in Settings → Terminal.")
+        showToast("Needs Remote PTY server")
+      }
       _uiState.value.nodes.any { it.path == "index.html" } -> runHtmlPreview("index.html")
-      else -> showToast("Open an HTML or JS/MJS file to run")
+      else -> showToast("Open a runnable file (JS/MJS/TS/HTML/Python/SQL) to run")
+    }
+  }
+
+  private fun dispatchJsRun(filePath: String, code: String, stripTs: Boolean, currentSettings: TitanSettings) {
+    val connectedPty = _uiState.value.terminalSessions.firstOrNull {
+      it.backend is PtyWebSocketBackend && it.backend.status.value == TerminalConnectionState.CONNECTED
+    }
+    val shouldUseTerminal = when (currentSettings.runMode) {
+      RunMode.TERMINAL -> true
+      RunMode.IN_APP -> false
+      RunMode.AUTO -> connectedPty != null
+    }
+    if (shouldUseTerminal && connectedPty != null) {
+      viewModelScope.launch {
+        workspaceRepo.writeFile(filePath, code)
+        _uiState.update { it.copy(workspaceMainTab = WorkspaceMainTab.TERMINAL) }
+        selectTerminalSession(connectedPty.id)
+        val cmd = if (stripTs) "npx ts-node $filePath\r" else "node $filePath\r"
+        connectedPty.backend.write(cmd)
+      }
+    } else {
+      runJsSandbox(filePath, code, stripTypeScript = stripTs)
     }
   }
 
@@ -787,14 +1223,47 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(htmlPreviewVisible = false) }
   }
 
+  private fun mergedEnvVars(): Map<String, String> =
+    settings.value.envVars + (_uiState.value.activeProject?.envVars ?: emptyMap())
+
+  fun runPackFileInApp(
+    packId: String,
+    filePath: String,
+    code: String,
+    language: CodeLanguage,
+    targetTerminalSessionId: String? = null,
+  ) {
+    val bundle = languagePackManager.readInstalledBundle(packId)
+    if (bundle.isNullOrBlank()) {
+      val pack = languagePackManager.packs.value.firstOrNull { it.id == packId }
+      if (pack != null) {
+        _uiState.update { it.copy(installPackPrompt = pack to filePath) }
+      }
+      return
+    }
+    if (targetTerminalSessionId == null) {
+      openBottomPanel(BottomPanelTab.OUTPUT)
+      appendOutput("RUN", "Running $filePath with ${language.displayName} pack...")
+    }
+    _uiState.update { it.copy(isRunningScript = true, lastExitCode = null, drawerOpen = false) }
+    languagePackRunner.runWithPack(
+      filePath = filePath,
+      code = code,
+      language = language,
+      packBundleJs = bundle,
+      timeoutSec = settings.value.runnerTimeoutSec,
+      onEvent = { ev -> handleRunnerEvent(ev, targetTerminalSessionId) },
+    )
+  }
+
   fun runJsSandbox(
     filePath: String,
     code: String,
     argv: List<String> = emptyList(),
+    stripTypeScript: Boolean = false,
     targetTerminalSessionId: String? = null,
   ) {
     viewModelScope.launch(Dispatchers.IO) {
-      // Snapshot virtual FS for synchronous fs.* access inside Worker
       val openTabs = _uiState.value.tabs.associateBy { it.path }
       val vfsMap = mutableMapOf<String, String>()
       for (node in _uiState.value.nodes.filter { !it.isDirectory }.take(120)) {
@@ -820,14 +1289,14 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         )
       }
 
-      val curSettings = settings.value
       nodeRunner.start(
         entryFile = filePath,
         code = code,
         virtualFiles = vfsMap,
-        envVars = curSettings.envVars,
+        envVars = mergedEnvVars(),
         argv = argv,
-        timeoutSec = curSettings.runnerTimeoutSec,
+        timeoutSec = settings.value.runnerTimeoutSec,
+        stripTypeScript = stripTypeScript,
         onEvent = { ev -> handleRunnerEvent(ev, targetTerminalSessionId) },
       )
     }
@@ -835,7 +1304,21 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun handleRunnerEvent(ev: RunnerEvent, terminalSessionId: String?) {
     val termSession = terminalSessionId?.let { id -> _uiState.value.terminalSessions.firstOrNull { it.id == id } }
+    val titanShell = termSession?.backend as? TitanShellBackend
     val localBackend = termSession?.backend as? LocalShellBackend
+
+    fun emitTerminalLine(line: String) {
+      when {
+        titanShell != null -> {
+          // Emit directly to active TitanShell session output
+          viewModelScope.launch {
+            // TitanShell's shared outputFlow isn't public to push outside write(), so fallback to output panel if needed
+            appendOutput("RUN", line.replace(Regex("\u001b\\[[0-9;]*m"), ""))
+          }
+        }
+        localBackend != null -> localBackend.emitExternalOutput(line)
+      }
+    }
 
     when (ev) {
       is RunnerEvent.Log -> {
@@ -846,30 +1329,24 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
             else -> ""
           }
           val reset = if (color.isNotEmpty()) "\u001b[0m" else ""
-          localBackend.emitExternalOutput("$color${ev.message}$reset\r\n")
+          emitTerminalLine("$color${ev.message}$reset\r\n")
           if (!ev.stack.isNullOrBlank()) {
-            localBackend.emitExternalOutput("\u001b[90m${ev.stack}\u001b[0m\r\n")
+            emitTerminalLine("\u001b[90m${ev.stack}\u001b[0m\r\n")
           }
         } else {
-          appendOutput(ev.level, ev.message, ev.stack)
+          appendOutput(ev.level, ev.message, ev.stack, ev.isInternalError)
         }
       }
       is RunnerEvent.WaitingForStdin -> {
         if (localBackend != null) {
           terminalPendingStdinId = ev.requestId
-          if (ev.prompt.isNotBlank()) {
-            localBackend.emitExternalOutput(ev.prompt)
-          }
+          if (ev.prompt.isNotBlank()) localBackend.emitExternalOutput(ev.prompt)
         } else {
-          if (ev.prompt.isNotBlank()) {
-            appendOutput("STDIN", ev.prompt)
-          }
+          if (ev.prompt.isNotBlank()) appendOutput("STDIN", ev.prompt)
           _uiState.update { it.copy(pendingStdinPrompt = ev.requestId to ev.prompt) }
         }
       }
-      is RunnerEvent.StdinCleared -> {
-        _uiState.update { it.copy(pendingStdinPrompt = null) }
-      }
+      is RunnerEvent.StdinCleared -> _uiState.update { it.copy(pendingStdinPrompt = null) }
       is RunnerEvent.FsWrite -> {
         viewModelScope.launch {
           workspaceRepo.writeFile(ev.path, ev.content)
@@ -878,7 +1355,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
       }
       is RunnerEvent.FsMkdir -> {
         viewModelScope.launch {
-          workspaceRepo.createFolder("", ev.path)
+          runCatching { workspaceRepo.createFolder("", ev.path, overwrite = true) }
           refreshWorkspaceTree()
         }
       }
@@ -917,6 +1394,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun stopRunningScript() {
     val termId = terminalRunnerSessionId
+    languagePackRunner.stop()
     nodeRunner.stop(emitStopped = true) { ev -> handleRunnerEvent(ev, termId) }
   }
 
@@ -924,10 +1402,17 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(outputAutoScroll = !it.outputAutoScroll) }
   }
 
-  fun appendOutput(level: String, message: String, stack: String? = null) {
+  fun appendOutput(
+    level: String,
+    message: String,
+    stack: String? = null,
+    isInternalError: Boolean = false,
+  ) {
     val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
     _uiState.update { state ->
-      state.copy(outputLogs = (state.outputLogs + OutputLogEntry(ts, level, message, stack)).takeLast(400))
+      state.copy(
+        outputLogs = (state.outputLogs + OutputLogEntry(ts, level, message, stack, isInternalError)).takeLast(400)
+      )
     }
   }
 
@@ -935,22 +1420,21 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(outputLogs = emptyList()) }
   }
 
-  // Terminal Sessions
+  // --- Terminal Sessions ---
+
   fun createTerminalSession(customSettings: TitanSettings = settings.value) {
     val id = UUID.randomUUID().toString()
     val num = terminalCounter++
     val backend = buildBackend(id, customSettings)
     val title = when (customSettings.terminalBackend) {
+      TerminalBackendType.TITANSHELL -> "${customSettings.shellProfile.shortLabel.lowercase()} #$num"
       TerminalBackendType.PTY_WEBSOCKET -> "pty #$num"
       TerminalBackendType.LOCAL_SHELL -> "sh #$num"
       TerminalBackendType.TERMUX_BRIDGE -> "termux #$num"
     }
     val session = TerminalSession(id = id, title = title, backend = backend)
     _uiState.update {
-      it.copy(
-        terminalSessions = it.terminalSessions + session,
-        activeTerminalId = id,
-      )
+      it.copy(terminalSessions = it.terminalSessions + session, activeTerminalId = id)
     }
     if (backend is LocalShellBackend) {
       viewModelScope.launch {
@@ -972,9 +1456,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun closeTerminalSession(id: String) {
     val session = _uiState.value.terminalSessions.firstOrNull { it.id == id } ?: return
-    session.backend.disconnect()
-    if (session.backend is LocalShellBackend) session.backend.dispose()
-    if (session.backend is PtyWebSocketBackend) session.backend.dispose()
+    disposeBackend(session.backend)
     _uiState.update { state ->
       val remaining = state.terminalSessions.filterNot { it.id == id }
       val nextId = if (state.activeTerminalId == id) remaining.firstOrNull()?.id else state.activeTerminalId
@@ -985,17 +1467,16 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   fun reconnectTerminalSession(id: String) {
     val currentSettings = settings.value
     val old = _uiState.value.terminalSessions.firstOrNull { it.id == id } ?: return
-    old.backend.disconnect()
-    if (old.backend is LocalShellBackend) old.backend.dispose()
-    if (old.backend is PtyWebSocketBackend) old.backend.dispose()
+    disposeBackend(old.backend)
 
     val newBackend = buildBackend(id, currentSettings)
-    val title = when (currentSettings.terminalBackend) {
-      TerminalBackendType.PTY_WEBSOCKET -> old.title.replaceBefore(" ", "pty")
-      TerminalBackendType.LOCAL_SHELL -> old.title.replaceBefore(" ", "sh")
-      TerminalBackendType.TERMUX_BRIDGE -> old.title.replaceBefore(" ", "termux")
+    val prefix = when (currentSettings.terminalBackend) {
+      TerminalBackendType.TITANSHELL -> currentSettings.shellProfile.shortLabel.lowercase()
+      TerminalBackendType.PTY_WEBSOCKET -> "pty"
+      TerminalBackendType.LOCAL_SHELL -> "sh"
+      TerminalBackendType.TERMUX_BRIDGE -> "termux"
     }
-    val updated = old.copy(title = title, backend = newBackend)
+    val updated = old.copy(title = old.title.replaceBefore(" ", prefix), backend = newBackend)
     _uiState.update { state ->
       state.copy(
         missingCommandHint = null,
@@ -1021,6 +1502,106 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun buildBackend(sessionId: String, s: TitanSettings): TerminalBackend = when (s.terminalBackend) {
+    TerminalBackendType.TITANSHELL -> TitanShellBackend(
+      initialProfile = s.shellProfile,
+      host = object : TitanShellHost {
+        override fun projectName(): String = _uiState.value.activeProject?.name ?: "workspace"
+        override fun projectRoot(): File = workspaceRepo.workspaceRoot
+        override fun envVars(): Map<String, String> = mergedEnvVars()
+        override fun gitBranch(): String = _uiState.value.gitBranch
+        override fun changedFiles(): List<Pair<String, String>> =
+          _uiState.value.scmChanges.map { it.path to it.status }
+
+        override fun gitCommit(message: String): String {
+          workspaceRepo.syncBaselineFromWorkspace()
+          val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+          val commit = LocalCommit(
+            id = UUID.randomUUID().toString().take(7),
+            message = message,
+            timestamp = ts,
+            fileCount = _uiState.value.scmChanges.size,
+          )
+          _uiState.update { it.copy(commitHistory = listOf(commit) + it.commitHistory, stagedPaths = emptySet()) }
+          refreshWorkspaceTree()
+          return "[${_uiState.value.gitBranch} ${commit.id}] $message"
+        }
+
+        override fun gitLog(): List<String> =
+          _uiState.value.commitHistory.map { "${it.id} (${it.timestamp}) ${it.message}" }
+
+        override fun gitDiff(filePath: String?): String {
+          val targets = _uiState.value.scmChanges.filter { filePath == null || it.path == filePath }
+          if (targets.isEmpty()) return "No changes."
+          return targets.joinToString("\r\n") { ch ->
+            "--- a/${ch.path}\r\n+++ b/${ch.path}\r\n[Modified: ${ch.newContent.length} chars vs ${ch.oldContent.length} baseline]"
+          }
+        }
+
+        override fun gitCheckoutBranch(branch: String, create: Boolean): String {
+          _uiState.update { it.copy(gitBranch = branch) }
+          _uiState.value.activeProject?.id?.let { id ->
+            viewModelScope.launch { projectRepo.updateProjectMeta(id) { it.copy(gitBranch = branch) } }
+          }
+          return if (create) "Switched to a new branch '$branch'" else "Switched to branch '$branch'"
+        }
+
+        override fun runNodeFile(relPath: String, args: List<String>, stripTs: Boolean) {
+          viewModelScope.launch {
+            val code = _uiState.value.tabs.firstOrNull { it.path == relPath }?.content
+              ?: workspaceRepo.readFile(relPath)
+            runJsSandbox(relPath, code, argv = args, stripTypeScript = stripTs)
+          }
+        }
+
+        override fun runPackFile(packId: String, relPath: String) {
+          viewModelScope.launch {
+            val pack = languagePackManager.packs.value.firstOrNull { it.id == packId }
+            if (pack != null && !pack.installed) {
+              _uiState.update { it.copy(installPackPrompt = pack to relPath) }
+            } else {
+              val code = _uiState.value.tabs.firstOrNull { it.path == relPath }?.content
+                ?: workspaceRepo.readFile(relPath)
+              val lang = com.example.fs.FileTypeCatalog.resolveFile(relPath).language
+              runPackFileInApp(packId, relPath, code, lang)
+            }
+          }
+        }
+
+        override fun listLanguagePacks(): List<String> =
+          languagePackManager.packs.value.map { p ->
+            val st = if (p.installed) "INSTALLED" else p.estimatedSizeLabel
+            "${p.id.padEnd(12)} ${p.name.padEnd(22)} [$st]"
+          }
+
+        override suspend fun installLanguagePack(packId: String): Result<String> {
+          return languagePackManager.installPack(packId, settings.value.downloadPacksWifiOnly)
+            .map { "Installed ${it.name} v${it.version}" }
+        }
+
+        override suspend fun removeLanguagePack(packId: String): String {
+          languagePackManager.removePack(packId)
+          return "Removed $packId pack."
+        }
+
+        override suspend fun cloneGitRepo(url: String): String {
+          val meta = projectRepo.cloneGitUrlAsProject(url)
+          refreshProjectsList()
+          return "Cloned '${meta.name}' into Desktop Projects."
+        }
+
+        override fun refreshTree() {
+          refreshWorkspaceTree()
+        }
+      },
+      onInterceptStdin = { typedLine ->
+        val reqId = terminalPendingStdinId
+        if (reqId != null && terminalRunnerSessionId == sessionId) {
+          terminalPendingStdinId = null
+          nodeRunner.provideStdin(reqId, typedLine)
+          true
+        } else false
+      },
+    )
     TerminalBackendType.PTY_WEBSOCKET -> PtyWebSocketBackend(s.terminalWsUrl, s.terminalToken)
     TerminalBackendType.LOCAL_SHELL -> LocalShellBackend(
       workspaceDir = workspaceRepo.workspaceRoot,
@@ -1044,12 +1625,23 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
           terminalPendingStdinId = null
           nodeRunner.provideStdin(reqId, typedLine)
           true
-        } else {
-          false
-        }
+        } else false
       },
     )
     TerminalBackendType.TERMUX_BRIDGE -> TermuxBridgeBackend()
+  }
+
+  private fun disposeBackend(backend: TerminalBackend) {
+    backend.disconnect()
+    when (backend) {
+      is TitanShellBackend -> backend.dispose()
+      is LocalShellBackend -> backend.dispose()
+      is PtyWebSocketBackend -> backend.dispose()
+    }
+  }
+
+  private fun disposeAllTerminals() {
+    _uiState.value.terminalSessions.forEach { disposeBackend(it.backend) }
   }
 
   fun showToast(msg: String) {
@@ -1063,11 +1655,8 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
   override fun onCleared() {
     super.onCleared()
+    languagePackRunner.stop()
     nodeRunner.stop(emitStopped = false)
-    _uiState.value.terminalSessions.forEach { session ->
-      session.backend.disconnect()
-      if (session.backend is LocalShellBackend) session.backend.dispose()
-      if (session.backend is PtyWebSocketBackend) session.backend.dispose()
-    }
+    disposeAllTerminals()
   }
 }

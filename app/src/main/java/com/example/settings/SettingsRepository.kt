@@ -26,10 +26,17 @@ class SettingsRepository(private val context: Context) {
     val AUTO_SAVE = booleanPreferencesKey("auto_save")
     val HAPTIC = booleanPreferencesKey("haptic")
     val TERMINAL_BACKEND = stringPreferencesKey("terminal_backend")
+    val SHELL_PROFILE = stringPreferencesKey("shell_profile")
+    val PS_BLUE_THEME = booleanPreferencesKey("ps_blue_theme")
+    val SHOW_TERM_CMD_BAR = booleanPreferencesKey("show_term_cmd_bar")
     val TERMINAL_WS_URL = stringPreferencesKey("terminal_ws_url")
     val TERMINAL_TOKEN = stringPreferencesKey("terminal_token")
     val RUN_MODE = stringPreferencesKey("run_mode")
     val RUNNER_TIMEOUT_SEC = intPreferencesKey("runner_timeout_sec")
+    val WORKSPACE_NAV_POS = stringPreferencesKey("workspace_nav_pos")
+    val SWIPE_WORKSPACE_TABS = booleanPreferencesKey("swipe_workspace_tabs")
+    val LANDSCAPE_SPLIT_VIEW = booleanPreferencesKey("landscape_split_view")
+    val PACKS_WIFI_ONLY = booleanPreferencesKey("packs_wifi_only")
     val ENV_VARS_JSON = stringPreferencesKey("env_vars_json")
   }
 
@@ -64,12 +71,23 @@ class SettingsRepository(private val context: Context) {
       hapticFeedback = prefs[Keys.HAPTIC] ?: true,
       terminalBackend = prefs[Keys.TERMINAL_BACKEND]?.let {
         runCatching { TerminalBackendType.valueOf(it) }.getOrNull()
-      } ?: TerminalBackendType.PTY_WEBSOCKET,
+      } ?: TerminalBackendType.TITANSHELL,
+      shellProfile = prefs[Keys.SHELL_PROFILE]?.let {
+        runCatching { TitanShellProfile.valueOf(it) }.getOrNull()
+      } ?: TitanShellProfile.POWERSHELL,
+      powerShellBlueTheme = prefs[Keys.PS_BLUE_THEME] ?: false,
+      showTerminalCommandBar = prefs[Keys.SHOW_TERM_CMD_BAR] ?: true,
       terminalWsUrl = prefs[Keys.TERMINAL_WS_URL] ?: "ws://10.0.2.2:7070",
       terminalToken = prefs[Keys.TERMINAL_TOKEN] ?: "titancode-dev-token",
       runMode = prefs[Keys.RUN_MODE]?.let { runCatching { RunMode.valueOf(it) }.getOrNull() }
         ?: RunMode.AUTO,
       runnerTimeoutSec = (prefs[Keys.RUNNER_TIMEOUT_SEC] ?: 30).coerceIn(5, 300),
+      workspaceNavPosition = prefs[Keys.WORKSPACE_NAV_POS]?.let {
+        runCatching { WorkspaceNavPosition.valueOf(it) }.getOrNull()
+      } ?: WorkspaceNavPosition.BOTTOM,
+      swipeWorkspaceTabs = prefs[Keys.SWIPE_WORKSPACE_TABS] ?: true,
+      landscapeSplitView = prefs[Keys.LANDSCAPE_SPLIT_VIEW] ?: true,
+      downloadPacksWifiOnly = prefs[Keys.PACKS_WIFI_ONLY] ?: false,
       envVars = envMap,
     )
   }
@@ -87,10 +105,17 @@ class SettingsRepository(private val context: Context) {
       prefs[Keys.AUTO_SAVE] = next.autoSave
       prefs[Keys.HAPTIC] = next.hapticFeedback
       prefs[Keys.TERMINAL_BACKEND] = next.terminalBackend.name
+      prefs[Keys.SHELL_PROFILE] = next.shellProfile.name
+      prefs[Keys.PS_BLUE_THEME] = next.powerShellBlueTheme
+      prefs[Keys.SHOW_TERM_CMD_BAR] = next.showTerminalCommandBar
       prefs[Keys.TERMINAL_WS_URL] = next.terminalWsUrl
       prefs[Keys.TERMINAL_TOKEN] = next.terminalToken
       prefs[Keys.RUN_MODE] = next.runMode.name
       prefs[Keys.RUNNER_TIMEOUT_SEC] = next.runnerTimeoutSec.coerceIn(5, 300)
+      prefs[Keys.WORKSPACE_NAV_POS] = next.workspaceNavPosition.name
+      prefs[Keys.SWIPE_WORKSPACE_TABS] = next.swipeWorkspaceTabs
+      prefs[Keys.LANDSCAPE_SPLIT_VIEW] = next.landscapeSplitView
+      prefs[Keys.PACKS_WIFI_ONLY] = next.downloadPacksWifiOnly
       val envObj = JSONObject()
       next.envVars.forEach { (k, v) -> envObj.put(k, v) }
       prefs[Keys.ENV_VARS_JSON] = envObj.toString()

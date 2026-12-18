@@ -1,8 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/titancode_launcher_fg_1797574037191"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left brace { -->
+    <path
+        android:pathData="M35,31 C28,31 27,35 27,41 L27,49 C27,52 24,53.5 21,54 C24,54.5 27,56 27,59 L27,67 C27,73 28,77 35,77"
+        android:strokeWidth="5.2"
+        android:strokeColor="#007ACC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Lowercase t -->
+    <path
+        android:pathData="M48,36 L48,68 C48,73 51,75 56,75 L59,75 M40,47 L58,47"
+        android:strokeWidth="5.4"
+        android:strokeColor="#EEEDF0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Colon : dots -->
+    <path
+        android:fillColor="#ECD53F"
+        android:pathData="M67,50 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+    <path
+        android:fillColor="#ECD53F"
+        android:pathData="M67,65 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+    <!-- Right brace } -->
+    <path
+        android:pathData="M73,31 C80,31 81,35 81,41 L81,49 C81,52 84,53.5 87,54 C84,54.5 81,56 81,59 L81,67 C81,73 80,77 73,77"
+        android:strokeWidth="5.2"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

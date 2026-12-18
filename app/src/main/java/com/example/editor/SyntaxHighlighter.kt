@@ -40,6 +40,12 @@ object SyntaxHighlighter {
   )
   private val pyConstants = setOf("True", "False", "None", "self", "cls", "print", "len", "range", "str", "int", "float", "list", "dict")
 
+  private val sqlKeywords = setOf(
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
+    "CREATE", "TABLE", "DROP", "ALTER", "JOIN", "LEFT", "RIGHT", "INNER", "ON", "GROUP", "BY",
+    "ORDER", "LIMIT", "PRIMARY", "KEY", "INTEGER", "TEXT", "REAL", "NOT", "NULL", "AS",
+  )
+
   private val cssProperties = setOf(
     "margin", "padding", "display", "place-items", "background", "color", "font-family", "font-size",
     "font-weight", "border", "border-radius", "width", "height", "min-height", "max-width", "position",
@@ -55,26 +61,38 @@ object SyntaxHighlighter {
     findCaseSensitive: Boolean = false,
     activeMatchIndex: Int = -1,
     activeBracketOffsets: Set<Int> = emptySet(),
+    maskEnvValues: Boolean = false,
   ): AnnotatedString {
     if (text.isEmpty()) return AnnotatedString("")
-    val builder = AnnotatedString.Builder(text)
 
-    // Skip heavy full-file regex highlighting above 120KB to guarantee 60fps typing/scrolling
-    if (text.length <= 120_000) {
+    val displayText = if (language == CodeLanguage.DOTENV && maskEnvValues) {
+      maskDotenvTextSameLength(text)
+    } else {
+      text
+    }
+
+    val builder = AnnotatedString.Builder(displayText)
+
+    if (displayText.length <= 120_000) {
       when (language) {
-        CodeLanguage.JAVASCRIPT, CodeLanguage.TYPESCRIPT ->
-          highlightCStyle(builder, text, jsKeywords, jsControls, jsConstants, tokens)
-        CodeLanguage.KOTLIN ->
-          highlightCStyle(builder, text, ktKeywords, ktControls, ktConstants, tokens)
-        CodeLanguage.PYTHON, CodeLanguage.SHELL ->
-          highlightPythonStyle(builder, text, pyKeywords, pyControls, pyConstants, tokens)
-        CodeLanguage.HTML -> highlightHtml(builder, text, tokens)
-        CodeLanguage.CSS -> highlightCss(builder, text, tokens)
-        CodeLanguage.JSON -> highlightJson(builder, text, tokens)
-        CodeLanguage.MARKDOWN -> highlightMarkdown(builder, text, tokens)
+        CodeLanguage.JAVASCRIPT, CodeLanguage.TYPESCRIPT, CodeLanguage.REACT_JSX, CodeLanguage.REACT_TSX ->
+          highlightCStyle(builder, displayText, jsKeywords, jsControls, jsConstants, tokens)
+        CodeLanguage.KOTLIN, CodeLanguage.JAVA, CodeLanguage.GO, CodeLanguage.RUST, CodeLanguage.CPP ->
+          highlightCStyle(builder, displayText, ktKeywords, ktControls, ktConstants, tokens)
+        CodeLanguage.PYTHON, CodeLanguage.SHELL, CodeLanguage.RUBY, CodeLanguage.LUA, CodeLanguage.PHP, CodeLanguage.DOCKER, CodeLanguage.GIT_IGNORE ->
+          highlightPythonStyle(builder, displayText, pyKeywords, pyControls, pyConstants, tokens)
+        CodeLanguage.HTML -> highlightHtml(builder, displayText, tokens)
+        CodeLanguage.CSS -> highlightCss(builder, displayText, tokens)
+        CodeLanguage.JSON -> highlightJson(builder, displayText, tokens)
+        CodeLanguage.MARKDOWN -> highlightMarkdown(builder, displayText, tokens)
+        CodeLanguage.DOTENV -> highlightDotenv(builder, displayText, tokens)
+        CodeLanguage.YAML, CodeLanguage.TOML -> highlightKeyValueConfig(builder, displayText, tokens)
+        CodeLanguage.SQL -> highlightSql(builder, displayText, tokens)
         CodeLanguage.PLAIN -> Unit
       }
-      highlightRainbowBrackets(builder, text, tokens, activeBracketOffsets)
+      if (language != CodeLanguage.DOTENV) {
+        highlightRainbowBrackets(builder, displayText, tokens, activeBracketOffsets)
+      }
     }
 
     if (findQuery.isNotEmpty()) {
@@ -82,6 +100,83 @@ object SyntaxHighlighter {
     }
 
     return builder.toAnnotatedString()
+  }
+
+  /**
+   * Masks `.env` values after `=` using `•` while keeping exact string length so OffsetMapping.Identity remains 1:1.
+   */
+  fun maskDotenvTextSameLength(text: String): String {
+    val lines = text.split('\n')
+    return lines.joinToString("\n") { line ->
+      val trimmed = line.trimStart()
+      if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+        line
+      } else {
+        val eq = line.indexOf('=')
+        if (eq > 0 && eq < line.length - 1) {
+          val prefix = line.substring(0, eq + 1)
+          val valuePart = line.substring(eq + 1)
+          val maskedVal = valuePart.map { ch ->
+            if (ch == ' ' || ch == '\t' || ch == '"' || ch == '\'') ch else '•'
+          }.joinToString("")
+          prefix + maskedVal
+        } else {
+          line
+        }
+      }
+    }
+  }
+
+  private fun highlightDotenv(builder: AnnotatedString.Builder, text: String, tokens: TitanDesignTokens) {
+    var offset = 0
+    for (line in text.split('\n')) {
+      val lineEnd = offset + line.length
+      val trimmed = line.trimStart()
+      when {
+        trimmed.startsWith("#") -> {
+          builder.addStyle(SpanStyle(color = tokens.tokComment, fontStyle = FontStyle.Italic), offset, lineEnd)
+        }
+        line.contains('=') -> {
+          val eq = line.indexOf('=')
+          builder.addStyle(SpanStyle(color = tokens.tokVariable, fontWeight = FontWeight.Medium), offset, offset + eq)
+          builder.addStyle(SpanStyle(color = tokens.fgMuted), offset + eq, offset + eq + 1)
+          if (eq + 1 < line.length) {
+            builder.addStyle(SpanStyle(color = tokens.tokString), offset + eq + 1, lineEnd)
+            Regex("\\$\\{[A-Za-z0-9_]+}").findAll(line, eq + 1).forEach { m ->
+              builder.addStyle(SpanStyle(color = tokens.tokConstant), offset + m.range.first, offset + m.range.last + 1)
+            }
+          }
+        }
+      }
+      offset = lineEnd + 1
+    }
+  }
+
+  private fun highlightKeyValueConfig(builder: AnnotatedString.Builder, text: String, tokens: TitanDesignTokens) {
+    Regex("(?m)#.*$").findAll(text).forEach { m ->
+      builder.addStyle(SpanStyle(color = tokens.tokComment, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1)
+    }
+    Regex("(?m)^\\s*([A-Za-z0-9_.-]+)\\s*[:=]").findAll(text).forEach { m ->
+      val g = m.groups[1] ?: return@forEach
+      builder.addStyle(SpanStyle(color = tokens.tokVariable), g.range.first, g.range.last + 1)
+    }
+    Regex("\"[^\"]*\"|'[^']*'").findAll(text).forEach { m ->
+      builder.addStyle(SpanStyle(color = tokens.tokString), m.range.first, m.range.last + 1)
+    }
+  }
+
+  private fun highlightSql(builder: AnnotatedString.Builder, text: String, tokens: TitanDesignTokens) {
+    Regex("--.*$", RegexOption.MULTILINE).findAll(text).forEach { m ->
+      builder.addStyle(SpanStyle(color = tokens.tokComment, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1)
+    }
+    Regex("'[^']*'").findAll(text).forEach { m ->
+      builder.addStyle(SpanStyle(color = tokens.tokString), m.range.first, m.range.last + 1)
+    }
+    Regex("\\b[A-Za-z_]+\\b").findAll(text).forEach { m ->
+      if (m.value.uppercase() in sqlKeywords) {
+        builder.addStyle(SpanStyle(color = tokens.tokKeyword, fontWeight = FontWeight.Medium), m.range.first, m.range.last + 1)
+      }
+    }
   }
 
   private fun highlightCStyle(
@@ -96,14 +191,12 @@ object SyntaxHighlighter {
     var i = 0
     while (i < n) {
       val c = text[i]
-      // Line comment //
       if (c == '/' && i + 1 < n && text[i + 1] == '/') {
         val end = text.indexOf('\n', i).let { if (it == -1) n else it }
         builder.addStyle(SpanStyle(color = tokens.tokComment, fontStyle = FontStyle.Italic), i, end)
         i = end
         continue
       }
-      // Block comment /* ... */
       if (c == '/' && i + 1 < n && text[i + 1] == '*') {
         val close = text.indexOf("*/", i + 2)
         val end = if (close == -1) n else close + 2
@@ -111,7 +204,6 @@ object SyntaxHighlighter {
         i = end
         continue
       }
-      // Strings ", ', `
       if (c == '"' || c == '\'' || c == '`') {
         val quote = c
         var j = i + 1
@@ -131,7 +223,6 @@ object SyntaxHighlighter {
         i = j
         continue
       }
-      // Numbers
       if (c.isDigit() && (i == 0 || !text[i - 1].isLetterOrDigit())) {
         var j = i + 1
         while (j < n && (text[j].isLetterOrDigit() || text[j] == '.' || text[j] == '_')) j++
@@ -139,13 +230,12 @@ object SyntaxHighlighter {
         i = j
         continue
       }
-      // Identifiers / keywords / types / functions
       if (c.isLetter() || c == '_' || c == '$') {
         var j = i + 1
         while (j < n && (text[j].isLetterOrDigit() || text[j] == '_' || text[j] == '$')) j++
         val word = text.substring(i, j)
         val nextNonSpace = skipSpaces(text, j)
-        val color: Color? = when {
+        val color: Color = when {
           word in controls -> tokens.tokControl
           word in keywords -> tokens.tokKeyword
           word in constants -> tokens.tokConstant
@@ -153,13 +243,10 @@ object SyntaxHighlighter {
           word.first().isUpperCase() -> tokens.tokType
           else -> tokens.tokVariable
         }
-        if (color != null) {
-          builder.addStyle(SpanStyle(color = color), i, j)
-        }
+        builder.addStyle(SpanStyle(color = color), i, j)
         i = j
         continue
       }
-      // Annotations @Decorator
       if (c == '@' && i + 1 < n && text[i + 1].isLetter()) {
         var j = i + 1
         while (j < n && (text[j].isLetterOrDigit() || text[j] == '_')) j++
@@ -345,7 +432,7 @@ object SyntaxHighlighter {
     val colors = listOf(tokens.tokBracket1, tokens.tokBracket2, tokens.tokBracket3)
     var depth = 0
     for (i in text.indices) {
-      when (val ch = text[i]) {
+      when (text[i]) {
         '(', '[', '{' -> {
           val color = colors[depth % colors.size]
           builder.addStyle(

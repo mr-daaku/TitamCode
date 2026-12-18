@@ -12,6 +12,17 @@ plugins {
 val versionFile = rootProject.file("VERSION")
 val titanVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.1.0"
 val titanBuildDate: String = LocalDate.now().toString()
+val titanGitCommit: String = runCatching {
+  val headFile = rootProject.file(".git/HEAD")
+  if (!headFile.exists()) return@runCatching "v$titanVersion"
+  val head = headFile.readText().trim()
+  val sha = if (head.startsWith("ref: ")) {
+    val refPath = head.removePrefix("ref: ").trim()
+    val refFile = rootProject.file(".git/$refPath")
+    if (refFile.exists()) refFile.readText().trim() else ""
+  } else head
+  if (sha.length >= 7) sha.take(7) else "v$titanVersion"
+}.getOrDefault("v$titanVersion")
 
 android {
   namespace = "com.example"
@@ -21,11 +32,12 @@ android {
     applicationId = "com.aistudio.titancode.k7m2vx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 2
+    versionCode = 3
     versionName = titanVersion
 
     buildConfigField("String", "TITAN_VERSION", "\"$titanVersion\"")
     buildConfigField("String", "BUILD_DATE", "\"$titanBuildDate\"")
+    buildConfigField("String", "GIT_COMMIT", "\"$titanGitCommit\"")
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

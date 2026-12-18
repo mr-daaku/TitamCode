@@ -163,6 +163,7 @@ fun CodeEditorPane(
   val highlighted = remember(
     fieldValue.text,
     tab.language,
+    tab.maskEnvValues,
     tokens,
     findQuery,
     findRegex,
@@ -179,6 +180,7 @@ fun CodeEditorPane(
       findCaseSensitive = findCaseSensitive,
       activeMatchIndex = activeMatchIndex,
       activeBracketOffsets = activeBrackets,
+      maskEnvValues = tab.isDotenv && tab.maskEnvValues,
     )
   }
 

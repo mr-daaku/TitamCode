@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -58,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -72,6 +74,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.settings.TitanSettings
+import com.example.settings.TitanShellProfile
 import com.example.ui.theme.TitanTheme
 import com.example.ui.theme.toFontFamily
 
@@ -81,6 +84,9 @@ data class TerminalSession(
   val backend: TerminalBackend,
   val buffer: AnsiTerminalBuffer = AnsiTerminalBuffer(maxScrollback = 5000),
 )
+
+private val PowerShellBlueBg = Color(0xFF012456)
+private val PowerShellWhiteFg = Color(0xFFEEEDF0)
 
 @Composable
 fun TerminalPanelView(
@@ -97,6 +103,7 @@ fun TerminalPanelView(
   onCloseSession: (String) -> Unit,
   onToggleSplit: () -> Unit,
   onReconnect: (String) -> Unit,
+  onToggleCommandBar: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
@@ -110,18 +117,27 @@ fun TerminalPanelView(
   }
   var ctrlActive by remember { mutableStateOf(false) }
   var altActive by remember { mutableStateOf(false) }
+  var tabCandidates by remember { mutableStateOf<List<String>>(emptyList()) }
 
   val activeSession = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
   val secondarySession = if (splitEnabled && sessions.size > 1) {
     sessions.firstOrNull { it.id != activeSession?.id }
   } else null
 
-  Column(modifier = modifier.fillMaxSize().background(tokens.bgPanel)) {
+  var inputText by remember(activeSession?.id) { mutableStateOf("") }
+  val titanShell = activeSession?.backend as? TitanShellBackend
+  var shellProfileTick by remember(activeSession?.id) { mutableIntStateOf(0) }
+  val activeProfile = remember(titanShell, shellProfileTick) { titanShell?.currentProfile() }
+  val useBluePowerShell = settings.powerShellBlueTheme && activeProfile == TitanShellProfile.POWERSHELL
+  val paneBg = if (useBluePowerShell) PowerShellBlueBg else tokens.bgPanel
+  val paneFg = if (useBluePowerShell) PowerShellWhiteFg else tokens.fg
+
+  Column(modifier = modifier.fillMaxSize().background(paneBg)) {
     // Terminal tab & action header
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .height(38.dp)
+        .height(40.dp)
         .background(tokens.bgSidebar)
         .padding(horizontal = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
@@ -173,6 +189,31 @@ fun TerminalPanelView(
         }
       }
 
+      if (titanShell != null && activeProfile != null) {
+        Box(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (activeProfile == TitanShellProfile.POWERSHELL) PowerShellBlueBg else tokens.bgInput)
+            .border(1.dp, tokens.accent, RoundedCornerShape(4.dp))
+            .clickable {
+              val next = if (activeProfile == TitanShellProfile.POWERSHELL) TitanShellProfile.BASH else TitanShellProfile.POWERSHELL
+              titanShell.switchProfile(next)
+              shellProfileTick++
+            }
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .testTag("terminal_profile_switch"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = activeProfile.shortLabel,
+            color = if (activeProfile == TitanShellProfile.POWERSHELL) PowerShellWhiteFg else tokens.fgActive,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+      }
+
       IconButton(onClick = onNewSession, modifier = Modifier.testTag("terminal_new")) {
         Icon(Icons.Filled.Add, contentDescription = "New terminal", tint = tokens.fg, modifier = Modifier.size(18.dp))
       }
@@ -200,16 +241,24 @@ fun TerminalPanelView(
         IconButton(
           onClick = {
             val clip = clipboard.getText()?.text ?: return@IconButton
-            activeSession.backend.write(clip)
+            inputText += clip
           },
           modifier = Modifier.testTag("terminal_paste"),
         ) {
           Icon(Icons.Filled.ContentPaste, contentDescription = "Paste into terminal", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
         }
+        IconButton(onClick = onToggleCommandBar, modifier = Modifier.testTag("terminal_toggle_cmdbar")) {
+          Icon(
+            Icons.Filled.Keyboard,
+            contentDescription = "Toggle input bar",
+            tint = if (settings.showTerminalCommandBar) tokens.accent else tokens.fgMuted,
+            modifier = Modifier.size(16.dp),
+          )
+        }
       }
     }
 
-    // Inline Hint Card for missing local tools (node/npm/git/python/pip)
+    // Inline Hint Card for missing tools in Local /system/bin/sh mode
     if (missingCommandHint != null) {
       Column(
         modifier = Modifier
@@ -224,7 +273,7 @@ fun TerminalPanelView(
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
             Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = tokens.warning, modifier = Modifier.size(16.dp))
             Text(
-              text = "`$missingCommandHint` is not installed in the local Android shell.",
+              text = "`$missingCommandHint` is unavailable in Android /system/bin/sh.",
               color = tokens.fgActive,
               fontSize = 12.sp,
               fontWeight = FontWeight.SemiBold,
@@ -238,7 +287,7 @@ fun TerminalPanelView(
           )
         }
         Text(
-          text = "Options: (1) Run the file with the ▶ in-app runner  (2) Connect a PTY server (Settings -> Terminal)  (3) Termux bridge (coming v0.3).",
+          text = "Switch to TitanShell (built-in offline), run with ▶ in-app runner, or connect a Remote PTY server.",
           color = tokens.fgMuted,
           fontSize = 11.sp,
         )
@@ -278,11 +327,12 @@ fun TerminalPanelView(
 
     HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
-    // Terminal Viewport(s) with tap-to-focus keyboard & pinch-zoom
+    // Terminal Viewport(s) — tap anywhere focuses keyboard!
     Box(
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth()
+        .background(paneBg)
         .clickable {
           runCatching {
             inputFocusRequester.requestFocus()
@@ -310,6 +360,8 @@ fun TerminalPanelView(
             scrollState = s1,
             fontSizeSp = terminalFontSize,
             settings = settings,
+            bgColor = paneBg,
+            fgColor = paneFg,
             modifier = Modifier.weight(1f).fillMaxHeight(),
           )
           Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(tokens.border))
@@ -318,6 +370,8 @@ fun TerminalPanelView(
             scrollState = s2,
             fontSizeSp = terminalFontSize,
             settings = settings,
+            bgColor = paneBg,
+            fgColor = paneFg,
             modifier = Modifier.weight(1f).fillMaxHeight(),
           )
         }
@@ -328,14 +382,45 @@ fun TerminalPanelView(
           scrollState = s1,
           fontSizeSp = terminalFontSize,
           settings = settings,
+          bgColor = paneBg,
+          fgColor = paneFg,
           modifier = Modifier.fillMaxSize(),
         )
       }
     }
 
+    // Tab-completion suggestion strip when multiple matches exist
+    if (tabCandidates.isNotEmpty()) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(tokens.bgSidebar)
+          .horizontalScroll(rememberScrollState())
+          .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        tabCandidates.forEach { candidate ->
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(4.dp))
+              .background(tokens.bgInput)
+              .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
+              .clickable {
+                val lastSpace = inputText.lastIndexOf(' ')
+                inputText = if (lastSpace == -1) candidate else inputText.substring(0, lastSpace + 1) + candidate
+                tabCandidates = emptyList()
+              }
+              .padding(horizontal = 8.dp, vertical = 4.dp),
+          ) {
+            Text(candidate, color = tokens.tokFunction, fontSize = 11.sp, fontFamily = settings.fontFamily.toFontFamily())
+          }
+        }
+      }
+    }
+
     HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
-    // Extra-Keys Row (Esc, Tab, Ctrl, Alt, Arrows, |, ~, /, -, $, Home, End, PgUp, PgDn)
+    // Expanded Extra-Keys Row: Esc, Tab, Ctrl, Alt, ↑ ↓ ← →, |, ~, /, \, -, $, >, &, Home, End, PgUp, PgDn
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -351,7 +436,13 @@ fun TerminalPanelView(
       }
       ExtraKeyButton("Tab", active = false) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        activeSession?.backend?.write("\t")
+        if (titanShell != null) {
+          val (completed, list) = titanShell.tabComplete(inputText)
+          inputText = completed
+          tabCandidates = list
+        } else {
+          activeSession?.backend?.write("\t")
+        }
       }
       ExtraKeyButton("Ctrl", active = ctrlActive) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -361,51 +452,72 @@ fun TerminalPanelView(
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         altActive = !altActive
       }
-      listOf(
-        "↑" to "\u001b[A",
-        "↓" to "\u001b[B",
-        "←" to "\u001b[D",
-        "→" to "\u001b[C",
-        "|" to "|",
-        "~" to "~",
-        "/" to "/",
-        "-" to "-",
-        "$" to "$",
-        "Home" to "\u001b[H",
-        "End" to "\u001b[F",
-        "PgUp" to "\u001b[5~",
-        "PgDn" to "\u001b[6~",
-      ).forEach { (label, seq) ->
-        ExtraKeyButton(label, active = false) {
+      ExtraKeyButton("↑", active = false) {
+        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (titanShell != null) {
+          titanShell.navigateHistory(-1)?.let { inputText = it }
+        } else {
+          activeSession?.backend?.write("\u001b[A")
+        }
+      }
+      ExtraKeyButton("↓", active = false) {
+        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (titanShell != null) {
+          titanShell.navigateHistory(+1)?.let { inputText = it }
+        } else {
+          activeSession?.backend?.write("\u001b[B")
+        }
+      }
+      ExtraKeyButton("←", active = false) { activeSession?.backend?.write("\u001b[D") }
+      ExtraKeyButton("→", active = false) { activeSession?.backend?.write("\u001b[C") }
+
+      listOf("|", "~", "/", "\\", "-", "$", ">", "&").forEach { ch ->
+        ExtraKeyButton(ch, active = false) {
           if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          if (settings.showTerminalCommandBar) {
+            inputText += ch
+          } else {
+            activeSession?.backend?.write(ch)
+          }
+        }
+      }
+
+      listOf("Home" to "\u001b[H", "End" to "\u001b[F", "PgUp" to "\u001b[5~", "PgDn" to "\u001b[6~").forEach { (label, seq) ->
+        ExtraKeyButton(label, active = false) {
           activeSession?.backend?.write(seq)
         }
       }
     }
 
-    // Command Input Bar (also focused when tapping terminal viewport)
-    if (activeSession != null) {
-      var inputText by remember(activeSession.id) { mutableStateOf("") }
+    // Input bar (optional compact visibility, still focusable when user taps terminal)
+    if (activeSession != null && settings.showTerminalCommandBar) {
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .background(tokens.bgEditor)
+          .background(if (useBluePowerShell) PowerShellBlueBg.copy(alpha = 0.9f) else tokens.bgEditor)
           .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text("$", color = tokens.ansiBrightGreen, fontFamily = settings.fontFamily.toFontFamily(), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        Text(
+          text = if (activeProfile == TitanShellProfile.POWERSHELL) "PS>" else "$",
+          color = if (activeProfile == TitanShellProfile.POWERSHELL) Color(0xFFF5F543) else tokens.ansiBrightGreen,
+          fontFamily = settings.fontFamily.toFontFamily(),
+          fontSize = 13.sp,
+          fontWeight = FontWeight.Bold,
+        )
         Spacer(modifier = Modifier.width(8.dp))
         Box(modifier = Modifier.weight(1f)) {
           if (inputText.isEmpty()) {
             Text(
-              text = if (ctrlActive) "Ctrl+<key> active (e.g. c, d, l)" else "Type shell command and press Send",
-              color = tokens.fgMuted,
+              text = if (ctrlActive) "Ctrl+<key> active (c, l, d)" else "Tap terminal or type command…",
+              color = if (useBluePowerShell) PowerShellWhiteFg.copy(alpha = 0.6f) else tokens.fgMuted,
               fontSize = 12.sp,
             )
           }
           BasicTextField(
             value = inputText,
             onValueChange = { next ->
+              tabCandidates = emptyList()
               if (ctrlActive && next.length == 1) {
                 val ch = next[0].uppercaseChar()
                 if (ch in 'A'..'Z') {
@@ -427,7 +539,7 @@ fun TerminalPanelView(
             singleLine = true,
             cursorBrush = SolidColor(tokens.accent),
             textStyle = TextStyle(
-              color = tokens.fg,
+              color = paneFg,
               fontFamily = settings.fontFamily.toFontFamily(),
               fontSize = 13.sp,
             ),
@@ -436,6 +548,7 @@ fun TerminalPanelView(
               onSend = {
                 activeSession.backend.write(inputText + "\r")
                 inputText = ""
+                tabCandidates = emptyList()
               }
             ),
             modifier = Modifier
@@ -448,12 +561,30 @@ fun TerminalPanelView(
           onClick = {
             activeSession.backend.write(inputText + "\r")
             inputText = ""
+            tabCandidates = emptyList()
           },
           modifier = Modifier.testTag("terminal_send"),
         ) {
           Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send command", tint = tokens.accent, modifier = Modifier.size(18.dp))
         }
       }
+    } else if (activeSession != null) {
+      // Hidden input target so tap-anywhere-on-terminal still brings up soft keyboard cleanly
+      BasicTextField(
+        value = inputText,
+        onValueChange = { next ->
+          if (next.endsWith("\n")) {
+            activeSession.backend.write(next.dropLast(1) + "\r")
+            inputText = ""
+          } else {
+            inputText = next
+          }
+        },
+        modifier = Modifier
+          .size(1.dp)
+          .focusRequester(inputFocusRequester)
+          .testTag("terminal_input"),
+      )
     }
   }
 }
@@ -464,6 +595,8 @@ private fun TerminalPaneCanvas(
   scrollState: ScrollState,
   fontSizeSp: Float,
   settings: TitanSettings,
+  bgColor: Color,
+  fgColor: Color,
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
@@ -489,7 +622,7 @@ private fun TerminalPaneCanvas(
   SelectionContainer {
     Box(
       modifier = modifier
-        .background(tokens.bgPanel)
+        .background(bgColor)
         .verticalScroll(scrollState)
         .padding(8.dp),
     ) {
@@ -498,7 +631,7 @@ private fun TerminalPaneCanvas(
         fontFamily = settings.fontFamily.toFontFamily(),
         fontSize = fontSizeSp.sp,
         lineHeight = (fontSizeSp * 1.35f).sp,
-        color = tokens.fg,
+        color = fgColor,
       )
     }
   }

@@ -46,7 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.editor.DocumentSymbol
-import com.example.editor.LanguageBadge
+import com.example.editor.FileIconBadge
 import com.example.fs.FsNode
 import com.example.ui.theme.TitanTheme
 
@@ -190,7 +190,7 @@ fun CommandPaletteOverlay(
                       .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                   ) {
-                    LanguageBadge(item.node.language, tokens)
+                    FileIconBadge(item.node.name, tokens)
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                       Text(item.node.name, color = tokens.fgActive, fontSize = 13.sp)
