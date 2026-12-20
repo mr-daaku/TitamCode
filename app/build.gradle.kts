@@ -32,13 +32,16 @@ android {
     applicationId = "com.aistudio.titancode.k7m2vx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 4
+    versionCode = 5
     versionName = titanVersion
 
     buildConfigField("String", "TITAN_VERSION", "\"$titanVersion\"")
     buildConfigField("String", "BUILD_DATE", "\"$titanBuildDate\"")
     buildConfigField("String", "GIT_COMMIT", "\"$titanGitCommit\"")
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    ndk {
+      abiFilters += listOf("arm64-v8a", "x86_64")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -81,6 +84,11 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
@@ -134,6 +142,8 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.commons.compress)
+  implementation(libs.tukaani.xz)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)

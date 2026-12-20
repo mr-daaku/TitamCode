@@ -9,20 +9,13 @@ import com.example.fs.FileTypeCatalog
 import com.example.fs.NameValidator
 import com.example.fs.ValidationResult
 import com.example.fs.WorkspaceRepository
-import com.example.settings.TitanShellProfile
 import com.example.terminal.AnsiTerminalBuffer
-import com.example.terminal.LocalShellBackend
-import com.example.terminal.NodeInterceptRequest
-import com.example.terminal.TitanShellBackend
-import com.example.terminal.TitanShellHost
+import com.example.terminal.TerminalThemes
 import com.example.ui.theme.DarkPlusTokens
-import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class TitanCodeCoreTest {
 
@@ -116,13 +109,14 @@ class TitanCodeCoreTest {
   }
 
   @Test
-  fun ansiBufferParsesSgrColorsAndClearScreen() {
-    val buffer = AnsiTerminalBuffer(maxScrollback = 5000)
-    buffer.append("\u001b[32mHello\u001b[0m World\nLine 2")
-    val text = buffer.toAnnotatedString(DarkPlusTokens)
+  fun ansiBufferParsesSgrColorsClearScreenAndSearch() {
+    val buffer = AnsiTerminalBuffer(maxScrollback = 10_000)
+    buffer.append("\u001b[32mHello\u001b[0m World\nLine 2 needle")
+    val text = buffer.toAnnotatedString(TerminalThemes.Campbell)
     assertTrue(text.text.contains("Hello World"))
-    assertTrue(text.text.contains("Line 2"))
+    assertTrue(text.text.contains("Line 2 needle"))
     assertTrue(text.spanStyles.isNotEmpty())
+    assertEquals(1, buffer.searchLines("needle").size)
 
     buffer.append("\u001b[2JAfterClear")
     assertEquals("AfterClear", buffer.toPlainText())
@@ -139,82 +133,5 @@ class TitanCodeCoreTest {
     val md = "# Title\n## Setup"
     val mdSymbols = SymbolExtractor.extract(md, CodeLanguage.MARKDOWN)
     assertEquals(2, mdSymbols.size)
-  }
-
-  @Test
-  fun localShellBackendInterceptsNodeCommand() {
-    val intercepted = mutableListOf<NodeInterceptRequest>()
-    val tmpDir = File(System.getProperty("java.io.tmpdir"), "titancode_test_ws").apply { mkdirs() }
-    val backend = LocalShellBackend(
-      workspaceDir = tmpDir,
-      onInterceptNode = { intercepted.add(it) },
-    )
-    backend.write("node first.mjs --flag\r")
-    assertEquals(1, intercepted.size)
-    assertEquals("first.mjs", intercepted[0].filePath)
-    assertEquals(listOf("--flag"), intercepted[0].args)
-    backend.dispose()
-    tmpDir.deleteRecursively()
-  }
-
-  @Test
-  fun titanShellExecutesPowerShellBashPipesRedirectsGitAndCompletion() = runBlocking {
-    val root = File(System.getProperty("java.io.tmpdir"), "titancode_shell_test_${System.nanoTime()}").apply {
-      mkdirs()
-    }
-    try {
-      var commits = 0
-      val host = object : TitanShellHost {
-        override fun projectName(): String = "demo"
-        override fun projectRoot(): File = root
-        override fun envVars(): Map<String, String> = mapOf("API_ENV" to "staging")
-        override fun gitBranch(): String = "main"
-        override fun changedFiles(): List<Pair<String, String>> = listOf("hello.txt" to "A")
-        override fun gitCommit(message: String): String {
-          commits++
-          return "[main abc1234] $message"
-        }
-        override fun gitLog(): List<String> = listOf("abc1234 initial")
-        override fun gitDiff(filePath: String?): String = ""
-        override fun gitCheckoutBranch(branch: String, create: Boolean): String = branch
-        override fun runNodeFile(relPath: String, args: List<String>, stripTs: Boolean) {}
-        override fun runPackFile(packId: String, relPath: String) {}
-        override fun listLanguagePacks(): List<String> = listOf("javascript   Built-in")
-        override suspend fun installLanguagePack(packId: String) = Result.success("ok")
-        override suspend fun removeLanguagePack(packId: String) = "removed"
-        override suspend fun cloneGitRepo(url: String) = "cloned"
-        override fun refreshTree() {}
-      }
-
-      val shell = TitanShellBackend(TitanShellProfile.POWERSHELL, host)
-      assertTrue(shell.promptString().contains("PS C:\\TitanCode\\demo>"))
-
-      shell.executeCommandLine("echo \"hello world\" > hello.txt && echo \"second line\" >> hello.txt")
-      val content = File(root, "hello.txt").readText()
-      assertTrue(content.contains("hello world"))
-      assertTrue(content.contains("second line"))
-
-      val (grepOut, _) = shell.executeCommandLine("cat hello.txt | grep second")
-      assertTrue(grepOut.contains("second line"))
-
-      val (envOut, _) = shell.executeCommandLine("echo \$API_ENV")
-      assertTrue(envOut.contains("staging"))
-
-      val (gitOut, _) = shell.executeCommandLine("git commit -m \"feat: add hello\"")
-      assertEquals(1, commits)
-      assertTrue(gitOut.contains("feat: add hello"))
-
-      val (completed, _) = shell.tabComplete("cat hel")
-      assertEquals("cat hello.txt", completed)
-
-      val (suggestOut, _) = shell.executeCommandLine("gitt status")
-      assertTrue("Expected git suggestion in: $suggestOut", suggestOut.contains("git"))
-
-      shell.switchProfile(TitanShellProfile.BASH)
-      assertTrue(shell.promptString().contains("user@titan"))
-      shell.dispose()
-    } finally {
-      root.deleteRecursively()
-    }
   }
 }

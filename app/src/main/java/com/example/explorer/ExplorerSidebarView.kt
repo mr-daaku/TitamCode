@@ -149,6 +149,18 @@ fun ExplorerSidebarView(
     }.mapValues { entry -> entry.value.map { it.name } }
   }
 
+  val caseCollisionPaths = remember(nodes) {
+    val colliding = mutableSetOf<String>()
+    nodes.groupBy { node ->
+      if ('/' in node.path) node.path.substringBeforeLast('/') else ""
+    }.values.forEach { siblings ->
+      siblings.groupBy { it.name.lowercase() }.values
+        .filter { it.size > 1 }
+        .forEach { group -> group.forEach { colliding.add(it.path) } }
+    }
+    colliding
+  }
+
   Column(modifier = modifier.fillMaxSize().background(tokens.bgSidebar)) {
     // Explorer Header + Actions
     Row(
@@ -372,6 +384,17 @@ fun ExplorerSidebarView(
                 )
               }
 
+              if (node.path in caseCollisionPaths) {
+                Text(
+                  text = "⚠️",
+                  fontSize = 11.sp,
+                  modifier = Modifier
+                    .clickable { renameTarget = node }
+                    .padding(horizontal = 3.dp)
+                    .testTag("explorer_collision_badge_${node.name}"),
+                )
+              }
+
               node.gitStatus?.let { status ->
                 val statusColor = when (status) {
                   "M" -> tokens.gitModified
@@ -421,6 +444,12 @@ fun ExplorerSidebarView(
                         onClick = { menuOpen = false; onPasteInto(node.path, ConflictResolution.KEEP_BOTH) },
                       )
                     }
+                  }
+                  if (node.path in caseCollisionPaths) {
+                    DropdownMenuItem(
+                      text = { Text("⚠️ Fix name (case conflict)", color = tokens.warning) },
+                      onClick = { menuOpen = false; renameTarget = node },
+                    )
                   }
                   DropdownMenuItem(
                     text = { Text("Rename", color = tokens.fg) },

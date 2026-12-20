@@ -1,6 +1,11 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -36,6 +41,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.projects.DesktopScreen
 import com.example.run.SettingsSidebarView
+import com.example.runtime.RuntimeDoctor
+import com.example.ui.DoctorScreenDialog
+import com.example.ui.OnboardingScreen
 import com.example.ui.theme.TitanCodeTheme
 import com.example.ui.theme.TitanSplashScreen
 import com.example.ui.theme.TitanTheme
@@ -52,62 +60,90 @@ class MainActivity : ComponentActivity() {
       val workbenchViewModel: WorkbenchViewModel = viewModel()
       val state by workbenchViewModel.uiState.collectAsState()
       val settings by workbenchViewModel.settings.collectAsState()
+      val runtimeState by workbenchViewModel.runtimeState.collectAsState()
       var showSplash by remember { mutableStateOf(true) }
 
       LaunchedEffect(Unit) {
-        delay(600)
+        delay(500)
         showSplash = false
       }
 
+      val notifPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+      val importSafFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) workbenchViewModel.importSafFolderAsProject(uri)
+      }
       val importZipAsProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) workbenchViewModel.importZipAsNewProject(uri)
       }
       var pendingExportProjectId by remember { mutableStateOf<String?>(null) }
       val exportProjectZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        val pid = pendingExportProjectId
-        pendingExportProjectId = null
-        if (uri != null && pid != null) {
-          workbenchViewModel.exportProjectZip(pid, uri)
-        }
+        val pid = pendingExportProjectId; pendingExportProjectId = null
+        if (uri != null && pid != null) workbenchViewModel.exportProjectZip(pid, uri)
+      }
+      val importThemeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) workbenchViewModel.importTerminalThemeJson(uri)
       }
 
       TitanCodeTheme(themeId = settings.themeId) {
         Box(modifier = Modifier.fillMaxSize()) {
-          when (state.currentScreen) {
-            AppScreen.DESKTOP -> {
-              DesktopScreen(
-                projects = state.projects,
-                sortOrder = state.projectSortOrder,
-                gridLayout = state.desktopGridLayout,
-                importProgress = state.desktopImportProgress,
-                onChangeSort = { workbenchViewModel.setProjectSortOrder(it) },
-                onToggleLayout = { workbenchViewModel.toggleDesktopLayout() },
-                onOpenProject = { workbenchViewModel.openProject(it) },
-                onCreateBlankOrTemplate = { name, tpl, emoji, color ->
-                  workbenchViewModel.createBlankOrTemplateProject(name, tpl, emoji, color)
-                },
-                onUploadZipProject = {
-                  importZipAsProjectLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed"))
-                },
-                onCloneGitUrl = { url, customName ->
-                  workbenchViewModel.cloneGitUrlAsProject(url, customName)
-                },
-                onRenameProject = { id, newName -> workbenchViewModel.renameProject(id, newName) },
-                onDuplicateProject = { id -> workbenchViewModel.duplicateProject(id) },
-                onExportProjectZip = { id ->
-                  pendingExportProjectId = id
-                  val name = state.projects.firstOrNull { it.meta.id == id }?.meta?.name ?: "project"
-                  exportProjectZipLauncher.launch("${name.replace(' ', '_')}.zip")
-                },
-                onUpdateIconColor = { id, emoji, color ->
-                  workbenchViewModel.updateProjectIconColor(id, emoji, color)
-                },
-                onDeleteProject = { id -> workbenchViewModel.deleteProject(id) },
-                onOpenGlobalSettings = { workbenchViewModel.setGlobalSettingsOpen(true) },
-              )
-            }
-            AppScreen.WORKSPACE -> {
-              TitanWorkbenchScreen(viewModel = workbenchViewModel)
+          if (!settings.onboardingCompleted) {
+            OnboardingScreen(
+              runtimeState = runtimeState,
+              phantomGuide = remember { RuntimeDoctor.phantomProcessGuideForSdk(Build.VERSION.SDK_INT) },
+              onStartInstall = { workbenchViewModel.startRuntimeInstall() },
+              onCancelInstall = { workbenchViewModel.cancelRuntimeInstall() },
+              onRequestNotifications = {
+                if (Build.VERSION.SDK_INT >= 33) {
+                  notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+              },
+              onOpenBatterySettings = {
+                runCatching {
+                  val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                  }
+                  startActivity(intent)
+                }
+              },
+              onComplete = { workbenchViewModel.completeOnboarding() },
+            )
+          } else {
+            when (state.currentScreen) {
+              AppScreen.DESKTOP -> {
+                DesktopScreen(
+                  projects = state.projects,
+                  sortOrder = state.projectSortOrder,
+                  gridLayout = state.desktopGridLayout,
+                  importProgress = state.desktopImportProgress,
+                  onChangeSort = { workbenchViewModel.setProjectSortOrder(it) },
+                  onToggleLayout = { workbenchViewModel.toggleDesktopLayout() },
+                  onOpenProject = { workbenchViewModel.openProject(it, startInTerminal = false) },
+                  onOpenProjectTerminal = { workbenchViewModel.openProject(it, startInTerminal = true) },
+                  onCreateBlankOrTemplate = { name, tpl, emoji, color ->
+                    workbenchViewModel.createBlankOrTemplateProject(name, tpl, emoji, color)
+                  },
+                  onImportSafFolder = { importSafFolderLauncher.launch(null) },
+                  onUploadZipProject = {
+                    importZipAsProjectLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed"))
+                  },
+                  onCloneGitUrl = { url, customName -> workbenchViewModel.cloneGitUrlAsProject(url, customName) },
+                  onRenameProject = { id, newName -> workbenchViewModel.renameProject(id, newName) },
+                  onDuplicateProject = { id -> workbenchViewModel.duplicateProject(id) },
+                  onExportProjectZip = { id ->
+                    pendingExportProjectId = id
+                    val name = state.projects.firstOrNull { it.meta.id == id }?.meta?.name ?: "project"
+                    exportProjectZipLauncher.launch("${name.replace(' ', '_')}.zip")
+                  },
+                  onUpdateIconColor = { id, emoji, color -> workbenchViewModel.updateProjectIconColor(id, emoji, color) },
+                  onDeleteProject = { id -> workbenchViewModel.deleteProject(id) },
+                  undoDeletedProject = state.undoDeletedProject,
+                  onUndoDelete = { workbenchViewModel.undoDeleteProject() },
+                  onOpenGlobalSettings = { workbenchViewModel.setGlobalSettingsOpen(true) },
+                )
+              }
+              AppScreen.WORKSPACE -> {
+                TitanWorkbenchScreen(viewModel = workbenchViewModel)
+              }
             }
           }
 
@@ -118,9 +154,7 @@ class MainActivity : ComponentActivity() {
               properties = DialogProperties(usePlatformDefaultWidth = false),
             ) {
               Surface(
-                modifier = Modifier
-                  .fillMaxWidth(0.94f)
-                  .fillMaxHeight(0.88f),
+                modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.88f),
                 shape = RoundedCornerShape(10.dp),
                 color = tokens.bgSidebar,
               ) {
@@ -129,21 +163,22 @@ class MainActivity : ComponentActivity() {
                     settings = settings,
                     activeProjectName = null,
                     projectEnvVars = emptyMap(),
-                    languagePacks = state.languagePacks,
-                    packsStorageBytes = state.packsStorageBytes,
                     onUpdateSettings = { workbenchViewModel.updateSettings(it) },
                     onUpdateProjectEnvVars = {},
-                    onInstallLanguagePack = { workbenchViewModel.installLanguagePack(it) },
-                    onRemoveLanguagePack = { workbenchViewModel.removeLanguagePack(it) },
-                    onReconnectTerminals = { workbenchViewModel.setGlobalSettingsOpen(false) },
+                    onOpenDoctor = {
+                      workbenchViewModel.setGlobalSettingsOpen(false)
+                      workbenchViewModel.openDoctor()
+                    },
+                    onOpenLanguages = {
+                      workbenchViewModel.setGlobalSettingsOpen(false)
+                      workbenchViewModel.showToast("Open any project to manage Languages & Tools in the terminal.")
+                    },
+                    onImportThemeJson = { importThemeLauncher.launch(arrayOf("application/json", "*/*")) },
                     modifier = Modifier.weight(1f),
                   )
-                  HorizontalDivider(color = tokens.border, thickness = 1.dp)
+                  HorizontalDivider(color = tokens.border)
                   Box(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .background(tokens.bgSidebar)
-                      .padding(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().background(tokens.bgSidebar).padding(horizontal = 12.dp, vertical = 4.dp),
                     contentAlignment = Alignment.CenterEnd,
                   ) {
                     TextButton(onClick = { workbenchViewModel.setGlobalSettingsOpen(false) }) {
@@ -155,11 +190,19 @@ class MainActivity : ComponentActivity() {
             }
           }
 
-          AnimatedVisibility(
-            visible = showSplash,
-            enter = fadeIn(),
-            exit = fadeOut(),
-          ) {
+          if (state.doctorOpen && state.doctorReport != null) {
+            DoctorScreenDialog(
+              report = state.doctorReport!!,
+              envKeys = (settings.envVars.keys + (state.activeProject?.envVars?.keys ?: emptySet())).sorted(),
+              onRefresh = { workbenchViewModel.refreshDoctor() },
+              onRepairRuntime = { workbenchViewModel.repairRuntime() },
+              onResetRuntime = { workbenchViewModel.resetRuntime() },
+              onShowToast = { workbenchViewModel.showToast(it) },
+              onDismiss = { workbenchViewModel.closeDoctor() },
+            )
+          }
+
+          AnimatedVisibility(visible = showSplash, enter = fadeIn(), exit = fadeOut()) {
             TitanSplashScreen()
           }
         }

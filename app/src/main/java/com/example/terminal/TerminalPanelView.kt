@@ -4,6 +4,8 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,16 +34,23 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Splitscreen
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,344 +61,549 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.runtime.GuestShellProfile
+import com.example.runtime.ManagedPtySession
+import com.example.runtime.PtyOutputChunk
+import com.example.runtime.SessionStatus
 import com.example.settings.TitanSettings
-import com.example.settings.TitanShellProfile
 import com.example.ui.theme.TitanTheme
 import com.example.ui.theme.toFontFamily
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 
-data class TerminalSession(
-  val id: String,
-  val title: String,
-  val backend: TerminalBackend,
-  val buffer: AnsiTerminalBuffer = AnsiTerminalBuffer(maxScrollback = 5000),
-)
-
-private val PowerShellBlueBg = Color(0xFF012456)
-private val PowerShellWhiteFg = Color(0xFFEEEDF0)
-
+/**
+ * Single real inline terminal UI for TitanCode v0.2.0 (R1, R5, R6, Section 6.2 & 6.3).
+ * - Typing appears directly inside the terminal at the prompt (NO bottom input box by default).
+ * - Optional "Compose bar" toggle (OFF by default) for long pastes.
+ * - Powered by TitanInput IME hardening layer (phantom U+200B, dedup, sticky Ctrl/Alt/Shift).
+ * - Exact Windows PowerShell / Campbell / Classic PowerShell / Dark+ / Light themes.
+ * - Status line (shell, cwd, last exit code via OSC 7/133), scrollback search, clickable URLs & file:line:col.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TerminalPanelView(
-  sessions: List<TerminalSession>,
+  sessions: List<ManagedPtySession>,
   activeSessionId: String?,
-  splitEnabled: Boolean,
+  outputEvents: SharedFlow<PtyOutputChunk>,
   settings: TitanSettings,
-  missingCommandHint: String?,
-  onDismissMissingHint: () -> Unit,
-  onRunInAppFromHint: () -> Unit,
-  onOpenTerminalSettings: () -> Unit,
   onSelectSession: (String) -> Unit,
-  onNewSession: () -> Unit,
-  onCloseSession: (String) -> Unit,
-  onToggleSplit: () -> Unit,
-  onReconnect: (String) -> Unit,
-  onToggleCommandBar: () -> Unit = {},
+  onNewSession: (GuestShellProfile) -> Unit,
+  onRenameSession: (String, String) -> Unit,
+  onDuplicateSession: (String) -> Unit,
+  onRestartSession: (String) -> Unit,
+  onKillSession: (String) -> Unit,
+  onResize: (cols: Int, rows: Int) -> Unit,
+  onFontSizeChanged: (Int) -> Unit,
+  onOpenDoctor: () -> Unit,
+  onOpenUrl: (String) -> Unit,
+  onOpenFileLine: (path: String, line: Int) -> Unit,
+  onToggleComposeBar: () -> Unit,
+  onChangeTerminalTheme: (TerminalThemeId) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val tokens = TitanTheme.tokens
   val clipboard = LocalClipboardManager.current
   val haptics = LocalHapticFeedback.current
   val keyboardController = LocalSoftwareKeyboardController.current
-  val inputFocusRequester = remember { FocusRequester() }
-  val scrollStates = remember { mutableStateMapOf<String, ScrollState>() }
-  var terminalFontSize by remember(settings.fontSizeSp) {
-    mutableFloatStateOf((settings.fontSizeSp - 1).coerceIn(10, 22).toFloat())
+  val density = LocalDensity.current
+  val coroutineScope = rememberCoroutineScope()
+  val focusRequester = remember { FocusRequester() }
+
+  val scheme = remember(settings.terminalThemeId) { TerminalThemes.byId(settings.terminalThemeId) }
+  var fontSizeSp by remember(settings.terminalFontSizeSp) {
+    mutableFloatStateOf(settings.terminalFontSizeSp.coerceIn(8, 32).toFloat())
   }
-  var ctrlActive by remember { mutableStateOf(false) }
-  var altActive by remember { mutableStateOf(false) }
-  var tabCandidates by remember { mutableStateOf<List<String>>(emptyList()) }
+  val buffers = remember { mutableStateMapOf<String, AnsiTerminalBuffer>() }
+  val scrollStates = remember { mutableStateMapOf<String, ScrollState>() }
+  var renderTick by remember { mutableIntStateOf(0) }
+
+  // TitanInput IME hardening layer (F6, Section 6.3)
+  val titanInput = remember { TitanInput() }
+  var modifiers by remember { mutableStateOf(TerminalModifiers()) }
+  var composeText by remember { mutableStateOf("") }
+  var hiddenFieldValue by remember { mutableStateOf(TitanInput.PHANTOM_CHAR) }
+  var newMenuOpen by remember { mutableStateOf(false) }
+  var themeMenuOpen by remember { mutableStateOf(false) }
+  var searchOpen by remember { mutableStateOf(false) }
+  var searchQuery by remember { mutableStateOf("") }
+  var renameTarget by remember { mutableStateOf<ManagedPtySession?>(null) }
+  var renameText by remember { mutableStateOf("") }
+  var tabMenuSessionId by remember { mutableStateOf<String?>(null) }
+  var pendingMultilinePaste by remember { mutableStateOf<String?>(null) }
+  var detectedLinks by remember { mutableStateOf<List<RunCommandMapper.DetectedOutputLink>>(emptyList()) }
+  var lastCtrlTapMs by remember { mutableStateOf(0L) }
+  var lastAltTapMs by remember { mutableStateOf(0L) }
+  var lastShiftTapMs by remember { mutableStateOf(0L) }
 
   val activeSession = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
-  val secondarySession = if (splitEnabled && sessions.size > 1) {
-    sessions.firstOrNull { it.id != activeSession?.id }
-  } else null
+  val activeStatus by (activeSession?.statusFlow?.collectAsState() ?: remember { mutableStateOf(SessionStatus.EXITED) })
+  val activeCwd by (activeSession?.cwdFlow?.collectAsState() ?: remember { mutableStateOf("/workspace") })
+  val activeExitCode by (activeSession?.lastExitCodeFlow?.collectAsState() ?: remember { mutableStateOf<Int?>(null) })
+  val failsafeReason by (activeSession?.failsafeReasonFlow?.collectAsState() ?: remember { mutableStateOf<String?>(null) })
+  val pwshNotice by (activeSession?.pwshFallbackNoticeFlow?.collectAsState() ?: remember { mutableStateOf<String?>(null) })
 
-  var inputText by remember(activeSession?.id) { mutableStateOf("") }
-  val titanShell = activeSession?.backend as? TitanShellBackend
-  var shellProfileTick by remember(activeSession?.id) { mutableIntStateOf(0) }
-  val activeProfile = remember(titanShell, shellProfileTick) { titanShell?.currentProfile() }
-  val useBluePowerShell = settings.powerShellBlueTheme && activeProfile == TitanShellProfile.POWERSHELL
-  val paneBg = if (useBluePowerShell) PowerShellBlueBg else tokens.bgPanel
-  val paneFg = if (useBluePowerShell) PowerShellWhiteFg else tokens.fg
+  // Re-attach buffers from ringBuffer on session creation/reload (T07)
+  LaunchedEffect(sessions.map { it.id }) {
+    sessions.forEach { s ->
+      if (s.id !in buffers) {
+        val buf = AnsiTerminalBuffer(
+          maxScrollback = settings.terminalScrollback,
+          onBell = {
+            if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+          },
+        )
+        val snap = s.ringBuffer.snapshotUtf8()
+        if (snap.isNotEmpty()) buf.append(snap)
+        buffers[s.id] = buf
+      }
+      if (s.id !in scrollStates) scrollStates[s.id] = ScrollState(0)
+    }
+  }
 
-  Column(modifier = modifier.fillMaxSize().background(paneBg)) {
-    // Terminal tab & action header
+  // Pump coalesced PTY chunks + send flow-control acks (Section 3, T06)
+  LaunchedEffect(outputEvents) {
+    outputEvents.collect { chunk ->
+      val buf = buffers.getOrPut(chunk.sessionId) { AnsiTerminalBuffer(settings.terminalScrollback) }
+      buf.append(chunk.text)
+      sessions.firstOrNull { it.id == chunk.sessionId }?.let { s ->
+        if (chunk.seq > 0L) s.ack(chunk.seq)
+      }
+      if (chunk.sessionId == activeSession?.id) {
+        val links = RunCommandMapper.extractLinks(chunk.text)
+        if (links.isNotEmpty()) detectedLinks = (links + detectedLinks).distinctBy { it.text }.take(4)
+      }
+      renderTick++
+    }
+  }
+
+  // Bind TitanInput emitter to active session
+  LaunchedEffect(activeSession?.id) {
+    titanInput.attach(
+      onEmitBytes = { bytes -> activeSession?.writeText(bytes) },
+      onModifiersChanged = { modifiers = it },
+    )
+    titanInput.resetBackingBuffer()
+    hiddenFieldValue = TitanInput.PHANTOM_CHAR
+  }
+
+  val activeBuffer = activeSession?.let { buffers[it.id] }
+  val activeScroll = activeSession?.let { scrollStates[it.id] }
+
+  LaunchedEffect(renderTick, activeSession?.id) {
+    if (activeScroll != null && renderTick > 0) {
+      activeScroll.scrollTo(activeScroll.maxValue)
+    }
+  }
+
+  Column(
+    modifier = modifier
+      .fillMaxSize()
+      .background(scheme.background)
+      .testTag("real_terminal_panel"),
+  ) {
+    // 1. Scrollable Session Tabs Header
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .height(40.dp)
+        .height(44.dp)
         .background(tokens.bgSidebar)
         .padding(horizontal = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Row(
-        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+        modifier = Modifier
+          .weight(1f)
+          .horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         sessions.forEach { session ->
           val isSelected = session.id == activeSession?.id
-          val connState by session.backend.status.collectAsState()
-          val dotColor = when (connState) {
-            TerminalConnectionState.CONNECTED -> tokens.ansiBrightGreen
-            TerminalConnectionState.CONNECTING, TerminalConnectionState.RECONNECTING -> tokens.warning
-            TerminalConnectionState.ERROR, TerminalConnectionState.DISCONNECTED -> tokens.error
+          val status by session.statusFlow.collectAsState()
+          val dotColor = when (status) {
+            SessionStatus.RUNNING -> Color(0xFF16C60C)
+            SessionStatus.STARTING -> Color(0xFFC19C00)
+            SessionStatus.FAILSAFE -> Color(0xFFE74856)
+            SessionStatus.KILLED -> Color(0xFFE74856)
+            SessionStatus.EXITED -> tokens.fgMuted
           }
-          Row(
-            modifier = Modifier
-              .minimumInteractiveComponentSize()
-              .clip(RoundedCornerShape(4.dp))
-              .background(if (isSelected) tokens.bgPanel else tokens.bgTabInactive)
-              .border(1.dp, if (isSelected) tokens.accent else tokens.border, RoundedCornerShape(4.dp))
-              .clickable { onSelectSession(session.id) }
-              .padding(horizontal = 8.dp, vertical = 4.dp)
-              .testTag("terminal_tab_${session.title}"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-            Text(session.title, color = if (isSelected) tokens.fgActive else tokens.fgMuted, fontSize = 11.sp)
-            Text(
-              text = connState.label,
-              color = dotColor,
-              fontSize = 9.sp,
-              fontWeight = FontWeight.Medium,
-            )
-            if (sessions.size > 1) {
-              Icon(
-                imageVector = Icons.Filled.Close,
-                contentDescription = "Kill ${session.title}",
-                tint = tokens.fgMuted,
-                modifier = Modifier
-                  .size(13.dp)
-                  .clickable { onCloseSession(session.id) },
+          Box {
+            Row(
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (isSelected) scheme.background else tokens.bgTabInactive)
+                .border(1.dp, if (isSelected) tokens.accent else tokens.border, RoundedCornerShape(6.dp))
+                .combinedClickable(
+                  onClick = { onSelectSession(session.id) },
+                  onLongClick = { tabMenuSessionId = session.id },
+                )
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .testTag("terminal_tab_${session.title}"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+              Text(
+                text = session.title,
+                color = if (isSelected) Color.White else tokens.fg,
+                fontSize = 11.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
+              if (sessions.size > 1) {
+                Icon(
+                  imageVector = Icons.Filled.Close,
+                  contentDescription = "Kill ${session.title}",
+                  tint = tokens.fgMuted,
+                  modifier = Modifier
+                    .size(14.dp)
+                    .clickable { onKillSession(session.id) },
+                )
+              }
+            }
+            DropdownMenu(
+              expanded = tabMenuSessionId == session.id,
+              onDismissRequest = { tabMenuSessionId = null },
+            ) {
+              DropdownMenuItem(text = { Text("Rename") }, onClick = {
+                tabMenuSessionId = null
+                renameText = session.title
+                renameTarget = session
+              })
+              DropdownMenuItem(text = { Text("Duplicate") }, onClick = {
+                tabMenuSessionId = null
+                onDuplicateSession(session.id)
+              })
+              DropdownMenuItem(text = { Text("Restart") }, onClick = {
+                tabMenuSessionId = null
+                buffers[session.id]?.clear()
+                onRestartSession(session.id)
+              })
+              DropdownMenuItem(text = { Text("Clear buffer") }, onClick = {
+                tabMenuSessionId = null
+                session.ringBuffer.clear()
+                buffers[session.id]?.clear()
+                renderTick++
+              })
+              DropdownMenuItem(text = { Text("Kill session", color = tokens.error) }, onClick = {
+                tabMenuSessionId = null
+                onKillSession(session.id)
+              })
             }
           }
         }
       }
 
-      if (titanShell != null && activeProfile != null) {
-        Box(
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (activeProfile == TitanShellProfile.POWERSHELL) PowerShellBlueBg else tokens.bgInput)
-            .border(1.dp, tokens.accent, RoundedCornerShape(4.dp))
-            .clickable {
-              val next = if (activeProfile == TitanShellProfile.POWERSHELL) TitanShellProfile.BASH else TitanShellProfile.POWERSHELL
-              titanShell.switchProfile(next)
-              shellProfileTick++
-            }
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-            .testTag("terminal_profile_switch"),
-          contentAlignment = Alignment.Center,
-        ) {
-          Text(
-            text = activeProfile.shortLabel,
-            color = if (activeProfile == TitanShellProfile.POWERSHELL) PowerShellWhiteFg else tokens.fgActive,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-          )
+      // New Session Profile Menu
+      Box {
+        IconButton(onClick = { newMenuOpen = true }, modifier = Modifier.testTag("terminal_new")) {
+          Icon(Icons.Filled.Add, contentDescription = "New terminal session", tint = tokens.fgActive, modifier = Modifier.size(19.dp))
+        }
+        DropdownMenu(expanded = newMenuOpen, onDismissRequest = { newMenuOpen = false }) {
+          DropdownMenuItem(text = { Text("PowerShell 7 (pwsh)") }, onClick = {
+            newMenuOpen = false; onNewSession(GuestShellProfile.POWERSHELL)
+          })
+          DropdownMenuItem(text = { Text("Bash (Debian)") }, onClick = {
+            newMenuOpen = false; onNewSession(GuestShellProfile.BASH)
+          })
+          DropdownMenuItem(text = { Text("Python 3 REPL") }, onClick = {
+            newMenuOpen = false; onNewSession(GuestShellProfile.PYTHON_REPL)
+          })
+          DropdownMenuItem(text = { Text("Node.js REPL") }, onClick = {
+            newMenuOpen = false; onNewSession(GuestShellProfile.NODE_REPL)
+          })
         }
       }
 
-      IconButton(onClick = onNewSession, modifier = Modifier.testTag("terminal_new")) {
-        Icon(Icons.Filled.Add, contentDescription = "New terminal", tint = tokens.fg, modifier = Modifier.size(18.dp))
+      // Theme picker
+      Box {
+        IconButton(onClick = { themeMenuOpen = true }, modifier = Modifier.testTag("terminal_theme_btn")) {
+          Icon(Icons.Filled.Palette, contentDescription = "Terminal theme", tint = tokens.fgMuted, modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = themeMenuOpen, onDismissRequest = { themeMenuOpen = false }) {
+          TerminalThemeId.entries.forEach { tid ->
+            DropdownMenuItem(
+              text = { Text(if (tid == settings.terminalThemeId) "✓ ${tid.displayName}" else tid.displayName) },
+              onClick = { themeMenuOpen = false; onChangeTerminalTheme(tid) },
+            )
+          }
+        }
       }
-      IconButton(onClick = onToggleSplit, modifier = Modifier.testTag("terminal_split")) {
+
+      IconButton(onClick = { searchOpen = !searchOpen }, modifier = Modifier.testTag("terminal_search_btn")) {
+        Icon(Icons.Filled.Search, contentDescription = "Search scrollback", tint = if (searchOpen) tokens.accent else tokens.fgMuted, modifier = Modifier.size(18.dp))
+      }
+      IconButton(onClick = {
+        val clip = clipboard.getText()?.text ?: return@IconButton
+        if (clip.contains('\n')) pendingMultilinePaste = clip
+        else activeSession?.writeText(titanInput.formatPaste(clip, bracketedPaste = true))
+      }, modifier = Modifier.testTag("terminal_paste")) {
+        Icon(Icons.Filled.ContentPaste, contentDescription = "Paste", tint = tokens.fgMuted, modifier = Modifier.size(17.dp))
+      }
+      IconButton(onClick = {
+        activeBuffer?.toPlainText()?.let { clipboard.setText(AnnotatedString(it)) }
+      }, modifier = Modifier.testTag("terminal_copy")) {
+        Icon(Icons.Filled.ContentCopy, contentDescription = "Copy output", tint = tokens.fgMuted, modifier = Modifier.size(17.dp))
+      }
+      IconButton(onClick = {
+        activeSession?.ringBuffer?.clear()
+        activeBuffer?.clear()
+        renderTick++
+      }, modifier = Modifier.testTag("terminal_clear")) {
+        Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear screen", tint = tokens.fgMuted, modifier = Modifier.size(17.dp))
+      }
+      IconButton(onClick = onToggleComposeBar, modifier = Modifier.testTag("terminal_toggle_compose")) {
         Icon(
-          Icons.Filled.Splitscreen,
-          contentDescription = "Split terminal",
-          tint = if (splitEnabled) tokens.accent else tokens.fgMuted,
+          Icons.Filled.Keyboard,
+          contentDescription = "Toggle optional compose bar",
+          tint = if (settings.showComposeBar) tokens.accent else tokens.fgMuted,
           modifier = Modifier.size(17.dp),
         )
       }
-      if (activeSession != null) {
-        IconButton(onClick = { onReconnect(activeSession.id) }, modifier = Modifier.testTag("terminal_reconnect")) {
-          Icon(Icons.Filled.Refresh, contentDescription = "Reconnect terminal", tint = tokens.fg, modifier = Modifier.size(17.dp))
-        }
-        IconButton(onClick = { activeSession.buffer.clear() }, modifier = Modifier.testTag("terminal_clear")) {
-          Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear terminal", tint = tokens.fg, modifier = Modifier.size(17.dp))
-        }
-        IconButton(
-          onClick = { clipboard.setText(AnnotatedString(activeSession.buffer.toPlainText())) },
-          modifier = Modifier.testTag("terminal_copy"),
-        ) {
-          Icon(Icons.Filled.ContentCopy, contentDescription = "Copy terminal output", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
-        }
-        IconButton(
-          onClick = {
-            val clip = clipboard.getText()?.text ?: return@IconButton
-            inputText += clip
-          },
-          modifier = Modifier.testTag("terminal_paste"),
-        ) {
-          Icon(Icons.Filled.ContentPaste, contentDescription = "Paste into terminal", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
-        }
-        IconButton(onClick = onToggleCommandBar, modifier = Modifier.testTag("terminal_toggle_cmdbar")) {
-          Icon(
-            Icons.Filled.Keyboard,
-            contentDescription = "Toggle input bar",
-            tint = if (settings.showTerminalCommandBar) tokens.accent else tokens.fgMuted,
-            modifier = Modifier.size(16.dp),
+    }
+
+    // 2. Honest Failsafe Banner (ONLY shown if Linux runtime / proot unavailable, Section 4.6)
+    if (activeStatus == SessionStatus.FAILSAFE || activeStatus == SessionStatus.KILLED) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(if (activeStatus == SessionStatus.KILLED) Color(0xFF4A1619) else Color(0xFF3E1818))
+          .padding(horizontal = 12.dp, vertical = 8.dp)
+          .testTag("terminal_failsafe_banner"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = Color(0xFFE74856), modifier = Modifier.size(18.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = if (activeStatus == SessionStatus.KILLED) {
+              "Session ended (killed by Android)"
+            } else {
+              "Limited mode — Linux runtime unavailable"
+            },
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
           )
+          Text(
+            text = failsafeReason ?: "Tap Doctor to see why and how to fix it.",
+            color = Color(0xFFFFD6D6),
+            fontSize = 11.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        TextButton(onClick = onOpenDoctor, modifier = Modifier.testTag("terminal_banner_doctor_btn")) {
+          Icon(Icons.Filled.HealthAndSafety, contentDescription = null, tint = Color(0xFFF9F1A5), modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(4.dp))
+          Text("Doctor", color = Color(0xFFF9F1A5), fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
       }
     }
 
-    // Inline Hint Card for missing tools in Local /system/bin/sh mode
-    if (missingCommandHint != null) {
-      Column(
+    if (!pwshNotice.isNullOrBlank()) {
+      Text(
+        text = pwshNotice!!,
+        color = Color(0xFFF9F1A5),
+        fontSize = 11.sp,
+        modifier = Modifier.fillMaxWidth().background(Color(0xFF2B2A14)).padding(horizontal = 12.dp, vertical = 4.dp),
+      )
+    }
+
+    // Optional Search Bar in scrollback
+    if (searchOpen) {
+      Row(
         modifier = Modifier
           .fillMaxWidth()
           .background(tokens.bgSidebar)
-          .border(1.dp, tokens.warning.copy(alpha = 0.7f))
-          .padding(10.dp)
-          .testTag("terminal_missing_hint_card"),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+          .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-            Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = tokens.warning, modifier = Modifier.size(16.dp))
-            Text(
-              text = "`$missingCommandHint` is unavailable in Android /system/bin/sh.",
-              color = tokens.fgActive,
-              fontSize = 12.sp,
-              fontWeight = FontWeight.SemiBold,
-            )
-          }
-          Icon(
-            Icons.Filled.Close,
-            contentDescription = "Dismiss hint",
-            tint = tokens.fgMuted,
-            modifier = Modifier.size(16.dp).clickable(onClick = onDismissMissingHint),
-          )
-        }
+        BasicTextField(
+          value = searchQuery,
+          onValueChange = { searchQuery = it },
+          singleLine = true,
+          cursorBrush = SolidColor(tokens.accent),
+          textStyle = TextStyle(color = tokens.fgActive, fontSize = 13.sp),
+          modifier = Modifier
+            .weight(1f)
+            .clip(RoundedCornerShape(6.dp))
+            .background(tokens.bgInput)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("terminal_search_input"),
+        )
         Text(
-          text = "Switch to TitanShell (built-in offline), run with ▶ in-app runner, or connect a Remote PTY server.",
+          text = "${activeBuffer?.searchLines(searchQuery)?.size ?: 0} hits",
           color = tokens.fgMuted,
           fontSize = 11.sp,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          Row(
-            modifier = Modifier
-              .minimumInteractiveComponentSize()
-              .clip(RoundedCornerShape(4.dp))
-              .background(tokens.accent)
-              .clickable(onClick = onRunInAppFromHint)
-              .padding(horizontal = 10.dp, vertical = 6.dp)
-              .testTag("hint_run_in_app_btn"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = tokens.fgStatusBar, modifier = Modifier.size(14.dp))
-            Text("Run in app", color = tokens.fgStatusBar, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-          }
-          Row(
-            modifier = Modifier
-              .minimumInteractiveComponentSize()
-              .clip(RoundedCornerShape(4.dp))
-              .background(tokens.bgInput)
-              .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
-              .clickable(onClick = onOpenTerminalSettings)
-              .padding(horizontal = 10.dp, vertical = 6.dp)
-              .testTag("hint_terminal_settings_btn"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            Icon(Icons.Filled.Settings, contentDescription = null, tint = tokens.fg, modifier = Modifier.size(14.dp))
-            Text("Terminal settings", color = tokens.fg, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-          }
+        IconButton(onClick = { searchOpen = false; searchQuery = "" }) {
+          Icon(Icons.Filled.Close, contentDescription = "Close search", tint = tokens.fgMuted, modifier = Modifier.size(16.dp))
         }
       }
     }
 
     HorizontalDivider(color = tokens.border, thickness = 1.dp)
 
-    // Terminal Viewport(s) — tap anywhere focuses keyboard!
+    // 3. Inline Terminal Viewport — tap anywhere focuses hidden IME-hardened input at the prompt (R6)
     Box(
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth()
-        .background(paneBg)
-        .clickable {
-          runCatching {
-            inputFocusRequester.requestFocus()
-            keyboardController?.show()
-          }
+        .background(scheme.background)
+        .onSizeChanged { size ->
+          val charW = with(density) { (fontSizeSp * 0.6f).sp.toPx() }.coerceAtLeast(1f)
+          val lineH = with(density) { (fontSizeSp * 1.38f).sp.toPx() }.coerceAtLeast(1f)
+          val cols = (size.width / charW).toInt().coerceIn(20, 300)
+          val rows = (size.height / lineH).toInt().coerceIn(5, 160)
+          onResize(cols, rows)
         }
         .pointerInput(Unit) {
           detectTransformGestures { _, _, zoom, _ ->
             if (zoom != 1f) {
-              terminalFontSize = (terminalFontSize * zoom).coerceIn(9f, 24f)
+              val next = (fontSizeSp * zoom).coerceIn(8f, 32f)
+              fontSizeSp = next
+              onFontSizeChanged(next.toInt())
             }
           }
+        }
+        .clickable {
+          runCatching {
+            titanInput.focus()
+            focusRequester.requestFocus()
+            keyboardController?.show()
+          }
+        }
+        .semantics {
+          contentDescription = "Terminal output for ${activeSession?.title ?: "shell"}. Tap to type inline."
+          liveRegion = LiveRegionMode.Polite
         },
     ) {
       if (activeSession == null) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          Text("No terminal session", color = tokens.fgMuted, fontSize = 13.sp)
-        }
-      } else if (secondarySession != null) {
-        Row(modifier = Modifier.fillMaxSize()) {
-          val s1 = scrollStates.getOrPut(activeSession.id) { ScrollState(0) }
-          val s2 = scrollStates.getOrPut(secondarySession.id) { ScrollState(0) }
-          TerminalPaneCanvas(
-            session = activeSession,
-            scrollState = s1,
-            fontSizeSp = terminalFontSize,
-            settings = settings,
-            bgColor = paneBg,
-            fgColor = paneFg,
-            modifier = Modifier.weight(1f).fillMaxHeight(),
-          )
-          Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(tokens.border))
-          TerminalPaneCanvas(
-            session = secondarySession,
-            scrollState = s2,
-            fontSizeSp = terminalFontSize,
-            settings = settings,
-            bgColor = paneBg,
-            fgColor = paneFg,
-            modifier = Modifier.weight(1f).fillMaxHeight(),
-          )
+        Column(
+          modifier = Modifier.fillMaxSize(),
+          verticalArrangement = Arrangement.Center,
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Text("No terminal session open", color = scheme.foreground.copy(alpha = 0.7f), fontSize = 14.sp)
+          Spacer(Modifier.height(8.dp))
+          TextButton(onClick = { onNewSession(settings.defaultShellProfile) }) {
+            Text("Start ${settings.defaultShellProfile.label}", color = tokens.accent)
+          }
         }
       } else {
-        val s1 = scrollStates.getOrPut(activeSession.id) { ScrollState(0) }
-        TerminalPaneCanvas(
-          session = activeSession,
-          scrollState = s1,
-          fontSizeSp = terminalFontSize,
-          settings = settings,
-          bgColor = paneBg,
-          fgColor = paneFg,
-          modifier = Modifier.fillMaxSize(),
+        val scroll = activeScroll ?: rememberScrollState()
+        val rendered = remember(renderTick, activeSession.id, scheme, searchQuery) {
+          activeBuffer?.toAnnotatedString(scheme, showCursor = true, searchHighlight = searchQuery)
+            ?: AnnotatedString("")
+        }
+        SelectionContainer {
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .verticalScroll(scroll)
+              .padding(horizontal = 10.dp, vertical = 8.dp),
+          ) {
+            Text(
+              text = rendered,
+              fontFamily = settings.fontFamily.toFontFamily(),
+              fontSize = fontSizeSp.sp,
+              lineHeight = (fontSizeSp * 1.38f).sp,
+              color = scheme.foreground,
+            )
+          }
+        }
+
+        // Jump to bottom chip when scrolled up
+        if (scroll.maxValue - scroll.value > 120) {
+          Box(
+            modifier = Modifier
+              .align(Alignment.BottomEnd)
+              .padding(10.dp)
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(16.dp))
+              .background(tokens.accent)
+              .clickable { coroutineScope.launch { scroll.animateScrollTo(scroll.maxValue) } }
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .testTag("terminal_jump_bottom"),
+          ) {
+            Icon(Icons.Filled.VerticalAlignBottom, contentDescription = "Jump to bottom", tint = Color.White, modifier = Modifier.size(16.dp))
+          }
+        }
+      }
+
+      // Hidden IME-hardened inline input field (NO visible bottom box by default! R6 / T12)
+      if (!settings.showComposeBar && activeSession != null) {
+        BasicTextField(
+          value = hiddenFieldValue,
+          onValueChange = { next ->
+            titanInput.handleTextBufferChange(next)
+            hiddenFieldValue = TitanInput.PHANTOM_CHAR
+          },
+          keyboardOptions = KeyboardOptions(
+            autoCorrectEnabled = false,
+            keyboardType = if (settings.keyboardCompatMode) KeyboardType.Password else KeyboardType.Ascii,
+            imeAction = ImeAction.Send,
+          ),
+          keyboardActions = KeyboardActions(
+            onSend = {
+              titanInput.dispatchInputEvent(TitanInputType.INSERT_LINE_BREAK)
+              hiddenFieldValue = TitanInput.PHANTOM_CHAR
+            }
+          ),
+          modifier = Modifier
+            .size(1.dp)
+            .alpha(0f)
+            .focusRequester(focusRequester)
+            .onPreviewKeyEvent { ev ->
+              if (ev.type == KeyEventType.KeyDown) {
+                val handled = titanInput.dispatchKeyDown(ev.nativeKeyEvent.displayLabel.toString(), ev.nativeKeyEvent.keyCode)
+                handled != null
+              } else false
+            }
+            .testTag("terminal_inline_input"),
         )
       }
     }
 
-    // Tab-completion suggestion strip when multiple matches exist
-    if (tabCandidates.isNotEmpty()) {
+    // Detected clickable URLs / localhost preview / file:line:col chips (Section 6.2 & 6.5, T18)
+    if (detectedLinks.isNotEmpty()) {
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -399,28 +612,82 @@ fun TerminalPanelView(
           .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        tabCandidates.forEach { candidate ->
-          Box(
+        detectedLinks.forEach { link ->
+          Row(
             modifier = Modifier
-              .clip(RoundedCornerShape(4.dp))
-              .background(tokens.bgInput)
-              .border(1.dp, tokens.border, RoundedCornerShape(4.dp))
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(6.dp))
+              .background(if (link.isLocalhostServer) tokens.accent.copy(alpha = 0.2f) else tokens.bgInput)
+              .border(1.dp, if (link.isLocalhostServer) tokens.accent else tokens.border, RoundedCornerShape(6.dp))
               .clickable {
-                val lastSpace = inputText.lastIndexOf(' ')
-                inputText = if (lastSpace == -1) candidate else inputText.substring(0, lastSpace + 1) + candidate
-                tabCandidates = emptyList()
+                if (link.isUrl) onOpenUrl(link.text)
+                else if (link.filePath != null) onOpenFileLine(link.filePath, link.line ?: 1)
               }
               .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
           ) {
-            Text(candidate, color = tokens.tokFunction, fontSize = 11.sp, fontFamily = settings.fontFamily.toFontFamily())
+            if (link.isLocalhostServer) {
+              Icon(Icons.Filled.OpenInBrowser, contentDescription = null, tint = tokens.accent, modifier = Modifier.size(13.dp))
+            }
+            Text(
+              text = if (link.isLocalhostServer) "Open preview ${link.text.substringAfter("://")}" else link.text.take(40),
+              color = if (link.isLocalhostServer) tokens.accent else tokens.fg,
+              fontSize = 11.sp,
+              maxLines = 1,
+            )
           }
+        }
+        IconButton(onClick = { detectedLinks = emptyList() }) {
+          Icon(Icons.Filled.Close, contentDescription = "Dismiss links", tint = tokens.fgMuted, modifier = Modifier.size(14.dp))
         }
       }
     }
 
-    HorizontalDivider(color = tokens.border, thickness = 1.dp)
+    // 4. Status line above extra keys: shell, cwd, last exit code (OSC 133)
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(Color(0xFF1A1A1B))
+        .padding(horizontal = 10.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "${activeSession?.profile?.shortLabel ?: "shell"} · $activeCwd",
+        color = tokens.fgMuted,
+        fontSize = 10.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.weight(1f),
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (activeExitCode != null) {
+          Text(
+            text = "exit $activeExitCode",
+            color = if (activeExitCode == 0) Color(0xFF16C60C) else Color(0xFFE74856),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+        if (activeStatus == SessionStatus.EXITED || activeStatus == SessionStatus.KILLED) {
+          Text(
+            text = "Restart",
+            color = tokens.accent,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clickable {
+              activeSession?.let { s ->
+                buffers[s.id]?.clear()
+                onRestartSession(s.id)
+              }
+            },
+          )
+        }
+      }
+    }
 
-    // Expanded Extra-Keys Row: Esc, Tab, Ctrl, Alt, ↑ ↓ ← →, |, ~, /, \, -, $, >, &, Home, End, PgUp, PgDn
+    // 5. Sticky Extra-Keys Row (Section 6.2, T11)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -430,230 +697,177 @@ fun TerminalPanelView(
       horizontalArrangement = Arrangement.spacedBy(4.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      ExtraKeyButton("Esc", active = false) {
+      ExtraKeyChip("Esc", StickyModifierState.OFF) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        activeSession?.backend?.write("\u001b")
+        titanInput.dispatchKeyDown("Escape")
       }
-      ExtraKeyButton("Tab", active = false) {
+      ExtraKeyChip("Tab", StickyModifierState.OFF) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        if (titanShell != null) {
-          val (completed, list) = titanShell.tabComplete(inputText)
-          inputText = completed
-          tabCandidates = list
-        } else {
-          activeSession?.backend?.write("\t")
-        }
+        titanInput.dispatchKeyDown("Tab")
       }
-      ExtraKeyButton("Ctrl", active = ctrlActive) {
+      ExtraKeyChip("Ctrl", modifiers.ctrl) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        ctrlActive = !ctrlActive
+        val now = System.currentTimeMillis()
+        val dbl = (now - lastCtrlTapMs) < 350L
+        lastCtrlTapMs = now
+        titanInput.setModifiers(modifiers.toggleCtrl(doubleTap = dbl))
       }
-      ExtraKeyButton("Alt", active = altActive) {
+      ExtraKeyChip("Alt", modifiers.alt) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        altActive = !altActive
+        val now = System.currentTimeMillis()
+        val dbl = (now - lastAltTapMs) < 350L
+        lastAltTapMs = now
+        titanInput.setModifiers(modifiers.toggleAlt(doubleTap = dbl))
       }
-      ExtraKeyButton("↑", active = false) {
+      ExtraKeyChip("Shift", modifiers.shift) {
         if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        if (titanShell != null) {
-          titanShell.navigateHistory(-1)?.let { inputText = it }
-        } else {
-          activeSession?.backend?.write("\u001b[A")
-        }
+        val now = System.currentTimeMillis()
+        val dbl = (now - lastShiftTapMs) < 350L
+        lastShiftTapMs = now
+        titanInput.setModifiers(modifiers.toggleShift(doubleTap = dbl))
       }
-      ExtraKeyButton("↓", active = false) {
-        if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        if (titanShell != null) {
-          titanShell.navigateHistory(+1)?.let { inputText = it }
-        } else {
-          activeSession?.backend?.write("\u001b[B")
-        }
-      }
-      ExtraKeyButton("←", active = false) { activeSession?.backend?.write("\u001b[D") }
-      ExtraKeyButton("→", active = false) { activeSession?.backend?.write("\u001b[C") }
-
-      listOf("|", "~", "/", "\\", "-", "$", ">", "&").forEach { ch ->
-        ExtraKeyButton(ch, active = false) {
+      listOf(
+        "←" to "ArrowLeft",
+        "↓" to "ArrowDown",
+        "↑" to "ArrowUp",
+        "→" to "ArrowRight",
+        "Home" to "Home",
+        "End" to "End",
+        "PgUp" to "PageUp",
+        "PgDn" to "PageDown",
+      ).forEach { (label, keyName) ->
+        ExtraKeyChip(label, StickyModifierState.OFF) {
           if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-          if (settings.showTerminalCommandBar) {
-            inputText += ch
-          } else {
-            activeSession?.backend?.write(ch)
-          }
+          titanInput.dispatchKeyDown(keyName)
         }
       }
-
-      listOf("Home" to "\u001b[H", "End" to "\u001b[F", "PgUp" to "\u001b[5~", "PgDn" to "\u001b[6~").forEach { (label, seq) ->
-        ExtraKeyButton(label, active = false) {
-          activeSession?.backend?.write(seq)
+      listOf("|", "~", "/", "\\", "-", "_", "$", ">", "<", "&", "*", "'", "\"", "{", "}", "[", "]", "(", ")", ":").forEach { sym ->
+        ExtraKeyChip(sym, StickyModifierState.OFF) {
+          if (settings.hapticFeedback) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          titanInput.dispatchInputEvent(TitanInputType.INSERT_TEXT, sym)
         }
       }
     }
 
-    // Input bar (optional compact visibility, still focusable when user taps terminal)
-    if (activeSession != null && settings.showTerminalCommandBar) {
+    // 6. OPTIONAL Compose Bar — OFF by default (R6, T12, T13)
+    if (settings.showComposeBar && activeSession != null) {
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .background(if (useBluePowerShell) PowerShellBlueBg.copy(alpha = 0.9f) else tokens.bgEditor)
-          .padding(horizontal = 8.dp, vertical = 6.dp),
+          .background(tokens.bgEditor)
+          .border(1.dp, tokens.border)
+          .padding(horizontal = 8.dp, vertical = 6.dp)
+          .testTag("terminal_compose_bar"),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text(
-          text = if (activeProfile == TitanShellProfile.POWERSHELL) "PS>" else "$",
-          color = if (activeProfile == TitanShellProfile.POWERSHELL) Color(0xFFF5F543) else tokens.ansiBrightGreen,
-          fontFamily = settings.fontFamily.toFontFamily(),
-          fontSize = 13.sp,
-          fontWeight = FontWeight.Bold,
+        BasicTextField(
+          value = composeText,
+          onValueChange = { composeText = it },
+          singleLine = false,
+          maxLines = 3,
+          cursorBrush = SolidColor(tokens.accent),
+          textStyle = TextStyle(color = tokens.fgActive, fontFamily = settings.fontFamily.toFontFamily(), fontSize = 13.sp),
+          decorationBox = { inner ->
+            if (composeText.isEmpty()) Text("Compose bar (for long pastes)…", color = tokens.fgMuted, fontSize = 12.sp)
+            inner()
+          },
+          modifier = Modifier
+            .weight(1f)
+            .focusRequester(focusRequester)
+            .testTag("terminal_compose_input"),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Box(modifier = Modifier.weight(1f)) {
-          if (inputText.isEmpty()) {
-            Text(
-              text = if (ctrlActive) "Ctrl+<key> active (c, l, d)" else "Tap terminal or type command…",
-              color = if (useBluePowerShell) PowerShellWhiteFg.copy(alpha = 0.6f) else tokens.fgMuted,
-              fontSize = 12.sp,
-            )
-          }
-          BasicTextField(
-            value = inputText,
-            onValueChange = { next ->
-              tabCandidates = emptyList()
-              if (ctrlActive && next.length == 1) {
-                val ch = next[0].uppercaseChar()
-                if (ch in 'A'..'Z') {
-                  val ctrlChar = (ch.code - 'A'.code + 1).toChar().toString()
-                  activeSession.backend.write(ctrlChar)
-                  ctrlActive = false
-                  inputText = ""
-                  return@BasicTextField
-                }
-              }
-              if (altActive && next.length == 1) {
-                activeSession.backend.write("\u001b${next}")
-                altActive = false
-                inputText = ""
-                return@BasicTextField
-              }
-              inputText = next
-            },
-            singleLine = true,
-            cursorBrush = SolidColor(tokens.accent),
-            textStyle = TextStyle(
-              color = paneFg,
-              fontFamily = settings.fontFamily.toFontFamily(),
-              fontSize = 13.sp,
-            ),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(
-              onSend = {
-                activeSession.backend.write(inputText + "\r")
-                inputText = ""
-                tabCandidates = emptyList()
-              }
-            ),
-            modifier = Modifier
-              .fillMaxWidth()
-              .focusRequester(inputFocusRequester)
-              .testTag("terminal_input"),
-          )
-        }
         IconButton(
           onClick = {
-            activeSession.backend.write(inputText + "\r")
-            inputText = ""
-            tabCandidates = emptyList()
+            if (composeText.isNotEmpty()) {
+              activeSession.writeText(titanInput.formatPaste(composeText, bracketedPaste = true) + "\r")
+              composeText = ""
+            }
           },
-          modifier = Modifier.testTag("terminal_send"),
+          modifier = Modifier.testTag("terminal_compose_send"),
         ) {
-          Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send command", tint = tokens.accent, modifier = Modifier.size(18.dp))
+          Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send composed text", tint = tokens.accent, modifier = Modifier.size(18.dp))
         }
       }
-    } else if (activeSession != null) {
-      // Hidden input target so tap-anywhere-on-terminal still brings up soft keyboard cleanly
-      BasicTextField(
-        value = inputText,
-        onValueChange = { next ->
-          if (next.endsWith("\n")) {
-            activeSession.backend.write(next.dropLast(1) + "\r")
-            inputText = ""
-          } else {
-            inputText = next
-          }
-        },
-        modifier = Modifier
-          .size(1.dp)
-          .focusRequester(inputFocusRequester)
-          .testTag("terminal_input"),
-      )
     }
+  }
+
+  // Multi-line bracketed paste confirmation (T17)
+  if (pendingMultilinePaste != null) {
+    val pastePayload = pendingMultilinePaste!!
+    AlertDialog(
+      onDismissRequest = { pendingMultilinePaste = null },
+      containerColor = tokens.bgSidebar,
+      title = { Text("Paste multi-line text?", color = tokens.fgActive, fontSize = 15.sp) },
+      text = {
+        Text(
+          "This clipboard text contains ${pastePayload.count { it == '\n' } + 1} lines and may execute commands immediately.",
+          color = tokens.fg,
+          fontSize = 12.sp,
+        )
+      },
+      confirmButton = {
+        TextButton(onClick = {
+          activeSession?.writeText(titanInput.formatPaste(pastePayload, bracketedPaste = true))
+          pendingMultilinePaste = null
+        }) { Text("Paste", color = tokens.accent) }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingMultilinePaste = null }) { Text("Cancel", color = tokens.fgMuted) }
+      },
+    )
+  }
+
+  // Rename session dialog (T15)
+  if (renameTarget != null) {
+    val target = renameTarget!!
+    AlertDialog(
+      onDismissRequest = { renameTarget = null },
+      containerColor = tokens.bgSidebar,
+      title = { Text("Rename session", color = tokens.fgActive, fontSize = 15.sp) },
+      text = {
+        OutlinedTextField(
+          value = renameText,
+          onValueChange = { renameText = it },
+          singleLine = true,
+          label = { Text("Tab name") },
+        )
+      },
+      confirmButton = {
+        TextButton(onClick = {
+          onRenameSession(target.id, renameText)
+          renameTarget = null
+        }) { Text("Save", color = tokens.accent) }
+      },
+      dismissButton = {
+        TextButton(onClick = { renameTarget = null }) { Text("Cancel", color = tokens.fgMuted) }
+      },
+    )
   }
 }
 
 @Composable
-private fun TerminalPaneCanvas(
-  session: TerminalSession,
-  scrollState: ScrollState,
-  fontSizeSp: Float,
-  settings: TitanSettings,
-  bgColor: Color,
-  fgColor: Color,
-  modifier: Modifier = Modifier,
-) {
+private fun ExtraKeyChip(label: String, state: StickyModifierState, onClick: () -> Unit) {
   val tokens = TitanTheme.tokens
-  var renderTick by remember(session.id) { mutableIntStateOf(0) }
-
-  LaunchedEffect(session.id) {
-    session.backend.outputFlow.collect { chunk ->
-      session.buffer.append(chunk)
-      renderTick++
-    }
+  val bg = when (state) {
+    StickyModifierState.LOCKED -> Color(0xFF16C60C)
+    StickyModifierState.LATCHED -> tokens.accent
+    StickyModifierState.OFF -> tokens.bgInput
   }
-
-  LaunchedEffect(renderTick) {
-    if (renderTick > 0) {
-      scrollState.scrollTo(scrollState.maxValue)
-    }
-  }
-
-  val renderedText = remember(renderTick, tokens) {
-    session.buffer.toAnnotatedString(tokens)
-  }
-
-  SelectionContainer {
-    Box(
-      modifier = modifier
-        .background(bgColor)
-        .verticalScroll(scrollState)
-        .padding(8.dp),
-    ) {
-      Text(
-        text = renderedText,
-        fontFamily = settings.fontFamily.toFontFamily(),
-        fontSize = fontSizeSp.sp,
-        lineHeight = (fontSizeSp * 1.35f).sp,
-        color = fgColor,
-      )
-    }
-  }
-}
-
-@Composable
-private fun ExtraKeyButton(label: String, active: Boolean, onClick: () -> Unit) {
-  val tokens = TitanTheme.tokens
+  val fg = if (state == StickyModifierState.OFF) tokens.fg else Color.White
   Box(
     modifier = Modifier
       .minimumInteractiveComponentSize()
-      .clip(RoundedCornerShape(4.dp))
-      .background(if (active) tokens.accent else tokens.bgInput)
-      .border(1.dp, if (active) tokens.accent else tokens.border, RoundedCornerShape(4.dp))
+      .clip(RoundedCornerShape(6.dp))
+      .background(bg)
+      .border(1.dp, if (state == StickyModifierState.OFF) tokens.border else bg, RoundedCornerShape(6.dp))
       .clickable(onClick = onClick)
       .padding(horizontal = 10.dp, vertical = 6.dp),
     contentAlignment = Alignment.Center,
   ) {
     Text(
-      text = label,
-      color = if (active) tokens.fgStatusBar else tokens.fg,
-      fontSize = 12.sp,
+      text = if (state == StickyModifierState.LOCKED) "$label•" else label,
+      color = fg,
+      fontSize = 11.sp,
       fontWeight = FontWeight.Medium,
     )
   }

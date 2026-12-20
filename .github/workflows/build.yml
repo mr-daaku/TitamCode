@@ -1,0 +1,65 @@
+name: TitanCode v0.2.0 Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK & CMake
+        run: sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Build libtitanpty.so (16 KB aligned)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: bash scripts/build-native.sh artifacts/native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: titan-native
+          path: artifacts/native
+
+  build-rootfs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install debootstrap & qemu
+        run: sudo apt-get update && sudo apt-get install -y debootstrap qemu-user-static xz-utils
+      - name: Build Debian 13 (trixie) arm64 rootfs
+        run: bash scripts/build-rootfs.sh artifacts/rootfs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: titan-rootfs
+          path: artifacts/rootfs
+
+  build-apk:
+    needs: [build-native, build-rootfs]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: titan-native
+          path: staged/
+      - uses: actions/download-artifact@v4
+        with:
+          name: titan-rootfs
+          path: staged/rootfs
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest
+      - name: Build APK with staged native + rootfs artifacts
+        run: bash scripts/build-apk.sh --artifacts staged
+      - uses: actions/upload-artifact@v4
+        with:
+          name: titancode-apk
+          path: apk/TitanCode-v*.apk

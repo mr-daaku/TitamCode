@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.2.0 (2026-12-20) — Real Terminal Rebuild
+### Added
+- **Real PTY + PRoot Architecture:** Native C/JNI PTY (`app/src/main/cpp/titanpty.c`, `CMakeLists.txt` with 16 KB ELF page-size alignment), `TitanPtyNative.kt`, `FakePty.kt`, `ProotCommandBuilder.kt`, `SystemFilesGenerator.kt`, `TerminalService.kt` (foreground service), and `SessionManager.kt` (up to 8 live sessions, 2 MB `ByteRingBuffer`, `PtyFlowController` 64 KB / 1 MB credit backpressure).
+- **Atomic Rootfs Installer (`RuntimeInstaller.kt`):** Streaming TAR/XZ/GZ extraction via Apache Commons Compress + Tukaani XZ, SHA-256 verification, >= 2.5x free-space guard, path-traversal and symlink-escape rejection, resumable checkpoints, and `installFromBundledAsset()`.
+- **Single Real Terminal & `TitanInput` (`terminal/`):** `TitanInput.kt` (U+200B phantom sentinel for Backspace, 50 ms dedup, sticky Ctrl/Alt/Shift, bracketed paste), `TerminalThemes.kt` (Campbell, Windows PowerShell, Classic PowerShell, Dark+, Light + Windows Terminal JSON import), `RunCommandMapper.kt` (file-extension mapping & clickable localhost/path:line links), `AnsiTerminalBuffer.kt`, and `TerminalPanelView.kt` (optional Compose bar OFF by default, Jump-to-bottom chip).
+- **Offline Language Manager & `titan` CLI:** Bundled `app/src/main/assets/titan/catalog.json` (20 Debian 13 `trixie` packages), `titan.sh` (`lang`, `doctor`, `mirror`, `pack`, `input-test`), and `.titanpack` SHA-256-verified export/import round-trip (`LanguagePackManager.kt`).
+- **SAF Folders, Linked Overlays & `TitanDocumentsProvider`:** `SafStorageHelper.kt` (skip-list, optional `.git`, traversal checks), `ProjectRepository` overlay directories (`node_modules`, `.venv`, `target`, `build`, `dist`, `.cache`) and soft-delete undo, `TitanDocumentsProvider.kt` exposing project folders to the system Files app, and Explorer case-insensitive sibling collision warnings (`⚠️` + Fix name).
+- **Onboarding & Runtime Doctor (`OnboardingAndDoctorScreens.kt`):** 5-step skippable Onboarding with honest `MissingArtifacts` card, `POST_NOTIFICATIONS` & battery guidance, SDK-aware Android 11/12/13/14+ phantom-process killer guide, redacted diagnostics copy, Repair, typed `"RESET"` confirmation, and licenses view.
+- **Build & Self-Test Automation:** `scripts/build-native.sh`, `scripts/build-rootfs.sh`, `scripts/build-apk.sh --artifacts <dir>`, `scripts/device-selftest.sh`, `app/src/main/assets/titan/device-selftest.sh`, `.github/workflows/build.yml`, `.gitattributes`, and updated `scripts/bump-version.mjs` (`--minor`, `--major`, explicit semver).
+- **Documentation:** `docs/ARCHITECTURE.md`, `docs/RUNTIME.md`, `docs/design-system.md`, `THIRD-PARTY-NOTICES.md`, `CHECKLIST.md`, and `TEST-REPORT.md`.
+
+### Changed
+- Bumped version from `v0.1.3` (`versionCode = 4`) to `v0.2.0` (`versionCode = 5`).
+- Unified **Run (▶)** to execute commands in the single active real PTY session (HTML/Markdown still open in-app preview). Removed separate `OUTPUT` tab, stdin box, and browser-shim messaging.
+- Updated `DesktopScreen` with "Open terminal here", SAF Folder import, linked-folder badge/info dialog, and undo delete banner.
+- Reorganized `SettingsSidebarView` into v0.2.0 categorized settings (`defaultShellProfile`, `terminalThemeId`, `showComposeBar = false`, `keyboardCompatMode`, `showRealLinuxPath`, `keepCpuAwake`, `volumeKeysAsCtrl`, `reduceMotion`, `packageMirrorUrl`, `pipNoCacheDir`, `customRunMappings`).
+- Updated `TitanCodeCoreTest.kt` and `ExampleRobolectricTest.kt` and added `TitanRuntimeV2Test.kt` covering T01–T11, T16, T18–T22, T25, T31–T32, T40, and T52.
+
+### Removed
+- `app/src/main/java/com/example/terminal/TitanShellBackend.kt` (simulated offline shell)
+- `app/src/main/java/com/example/run/NodeRunner.kt` (browser/JS shim runner)
+- `app/src/main/java/com/example/run/LanguagePackRunner.kt` (WASM/CDN pack runner)
+- `app/src/test/java/com/example/NodeRunnerEventLoopTest.kt` (tests for removed NodeRunner)
+- `server/index.js` (legacy companion WebSocket PTY server)
+- `server/package.json` (legacy companion server manifest)
+- All references to `PtyWebSocketBackend`, `LocalShellBackend`, `TermuxBridgeBackend`, WASM packs, and external runtime CDNs (`cdn.jsdelivr.net`, `pyodide`, `esm.sh`).
+
 ## v0.1.3 (2026-12-18)
 ### Fixed
 - **NodeRunner Event Loop (Early Exit):** Emulated the Node.js event loop inside the runner worker so scripts never exit early with code `0` while async work is still pending.

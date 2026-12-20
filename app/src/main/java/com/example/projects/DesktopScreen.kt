@@ -103,7 +103,9 @@ fun DesktopScreen(
   onChangeSort: (ProjectSortOrder) -> Unit,
   onToggleLayout: () -> Unit,
   onOpenProject: (String) -> Unit,
+  onOpenProjectTerminal: (String) -> Unit,
   onCreateBlankOrTemplate: (name: String, template: ProjectTemplate, emoji: String, colorHex: Long) -> Unit,
+  onImportSafFolder: () -> Unit,
   onUploadZipProject: () -> Unit,
   onCloneGitUrl: (url: String, customName: String?) -> Unit,
   onRenameProject: (projectId: String, newName: String) -> Unit,
@@ -111,6 +113,8 @@ fun DesktopScreen(
   onExportProjectZip: (projectId: String) -> Unit,
   onUpdateIconColor: (projectId: String, emoji: String, colorHex: Long) -> Unit,
   onDeleteProject: (projectId: String) -> Unit,
+  undoDeletedProject: ProjectMeta?,
+  onUndoDelete: () -> Unit,
   onOpenGlobalSettings: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -122,6 +126,7 @@ fun DesktopScreen(
   var iconColorTarget by remember { mutableStateOf<ProjectMeta?>(null) }
   var deleteTarget by remember { mutableStateOf<ProjectMeta?>(null) }
   var timestampTooltipTarget by remember { mutableStateOf<ProjectMeta?>(null) }
+  var linkedFolderInfoOpen by remember { mutableStateOf(false) }
 
   val filtered = remember(projects, searchQuery) {
     val q = searchQuery.trim().lowercase()
@@ -299,6 +304,25 @@ fun DesktopScreen(
         }
       }
 
+      if (undoDeletedProject != null) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(tokens.bgSidebar)
+            .border(1.dp, tokens.accent, RoundedCornerShape(6.dp))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text("Deleted '${undoDeletedProject.name}'", color = tokens.fg, fontSize = 12.sp)
+          TextButton(onClick = onUndoDelete) {
+            Text("UNDO", color = tokens.accent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+          }
+        }
+      }
+
       Spacer(modifier = Modifier.height(12.dp))
 
       if (filtered.isEmpty()) {
@@ -346,6 +370,8 @@ fun DesktopScreen(
                   ProjectCard(
                     summary = summary,
                     onOpen = { onOpenProject(summary.meta.id) },
+                    onOpenTerminal = { onOpenProjectTerminal(summary.meta.id) },
+                    onShowLinkedInfo = { linkedFolderInfoOpen = true },
                     onRename = { renameTarget = summary.meta },
                     onDuplicate = { onDuplicateProject(summary.meta.id) },
                     onExportZip = { onExportProjectZip(summary.meta.id) },
@@ -374,6 +400,10 @@ fun DesktopScreen(
       onCreateBlankOrTemplate = { name, template, emoji, color ->
         newProjectSheetOpen = false
         onCreateBlankOrTemplate(name, template, emoji, color)
+      },
+      onPickFolder = {
+        newProjectSheetOpen = false
+        onImportSafFolder()
       },
       onPickZip = {
         newProjectSheetOpen = false
@@ -445,6 +475,24 @@ fun DesktopScreen(
       },
     )
   }
+
+  if (linkedFolderInfoOpen) {
+    AlertDialog(
+      onDismissRequest = { linkedFolderInfoOpen = false },
+      containerColor = tokens.bgSidebar,
+      title = { Text("Linked Folder Limitations", color = tokens.fgActive, fontSize = 16.sp) },
+      text = {
+        Text(
+          "Android shared storage does not support POSIX symlinks or executable permissions. TitanCode redirects node_modules, .venv, target, build, dist, and .cache into fast private overlay folders automatically. For best performance, use Import Folder (SAF).",
+          color = tokens.fgMuted,
+          fontSize = 12.sp,
+        )
+      },
+      confirmButton = {
+        TextButton(onClick = { linkedFolderInfoOpen = false }) { Text("Got it", color = tokens.accent) }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -452,6 +500,8 @@ fun DesktopScreen(
 private fun ProjectCard(
   summary: ProjectSummary,
   onOpen: () -> Unit,
+  onOpenTerminal: () -> Unit,
+  onShowLinkedInfo: () -> Unit,
   onRename: () -> Unit,
   onDuplicate: () -> Unit,
   onExportZip: () -> Unit,
@@ -526,6 +576,10 @@ private fun ProjectCard(
             onClick = { menuOpen = false; onOpen() },
           )
           DropdownMenuItem(
+            text = { Text("Open terminal here", color = tokens.fg) },
+            onClick = { menuOpen = false; onOpenTerminal() },
+          )
+          DropdownMenuItem(
             leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null, tint = tokens.fgMuted, modifier = Modifier.size(16.dp)) },
             text = { Text("Rename", color = tokens.fg) },
             onClick = { menuOpen = false; onRename() },
@@ -569,6 +623,15 @@ private fun ProjectCard(
       }
     }
 
+    if (meta.isLinkedFolder) {
+      Text(
+        text = "Linked folder · limited filesystem (What's this?)",
+        color = tokens.warning,
+        fontSize = 10.sp,
+        modifier = Modifier.clickable(onClick = onShowLinkedInfo),
+      )
+    }
+
     HorizontalDivider(color = tokens.border.copy(alpha = 0.6f), thickness = 1.dp)
 
     Column(
@@ -595,6 +658,7 @@ private fun NewProjectDialog(
   existingNames: List<String>,
   onDismiss: () -> Unit,
   onCreateBlankOrTemplate: (name: String, template: ProjectTemplate, emoji: String, colorHex: Long) -> Unit,
+  onPickFolder: () -> Unit,
   onPickZip: () -> Unit,
   onCloneGit: (url: String, customName: String?) -> Unit,
 ) {
@@ -620,7 +684,7 @@ private fun NewProjectDialog(
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          listOf("TEMPLATE" to "Create", "ZIP" to "Upload ZIP", "GIT" to "Clone Git").forEach { (id, label) ->
+          listOf("TEMPLATE" to "Create", "FOLDER" to "Folder", "ZIP" to "ZIP", "GIT" to "Git").forEach { (id, label) ->
             val active = mode == id
             Box(
               modifier = Modifier
@@ -698,6 +762,29 @@ private fun NewProjectDialog(
                     .clickable { selectedEmoji = em },
                   contentAlignment = Alignment.Center,
                 ) { Text(em, fontSize = 15.sp) }
+              }
+            }
+          }
+          "FOLDER" -> {
+            Text(
+              text = "Import any phone folder via Android's Storage Access Framework (recommended for full POSIX symlinks, chmod, and fast npm/pip performance). Heavy folders like node_modules and .venv are skipped automatically.",
+              color = tokens.fgMuted,
+              fontSize = 12.sp,
+            )
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .background(tokens.accent)
+                .clickable(onClick = onPickFolder)
+                .padding(vertical = 12.dp)
+                .testTag("new_project_pick_folder"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Filled.FolderOpen, null, tint = tokens.fgStatusBar, modifier = Modifier.size(18.dp))
+                Text("Select phone folder (SAF)", color = tokens.fgStatusBar, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
               }
             }
           }

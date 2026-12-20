@@ -25,6 +25,8 @@ import java.util.zip.ZipOutputStream
 class ProjectRepository(private val context: Context) {
 
   val projectsBaseDir: File = File(context.filesDir, "titancode_projects")
+  val overlaysBaseDir: File = File(context.filesDir, "overlays")
+  private val trashBaseDir: File = File(context.filesDir, "titancode_trash")
   private val baselinesBaseDir: File = File(context.filesDir, "titancode_project_baselines")
   private val metaFile: File = File(projectsBaseDir, "projects_meta.json")
   private val legacyWorkspaceDir: File = File(context.filesDir, "titancode_workspace")
@@ -37,6 +39,7 @@ class ProjectRepository(private val context: Context) {
     .build()
 
   fun projectDir(projectId: String): File = File(projectsBaseDir, projectId)
+  fun overlayDir(projectId: String): File = File(overlaysBaseDir, projectId)
   fun baselineDir(projectId: String): File = File(baselinesBaseDir, projectId)
 
   suspend fun ensureInitialized(): List<ProjectMeta> = withContext(Dispatchers.IO) {
@@ -127,6 +130,47 @@ class ProjectRepository(private val context: Context) {
     // CRITICAL: Blank projects start with ZERO files!
     projectDir(meta.id).mkdirs()
     baselineDir(meta.id).mkdirs()
+    saveMetaList(existing + meta)
+    meta
+  }
+
+  suspend fun createLinkedProject(
+    name: String,
+    hostPath: String,
+    iconEmoji: String = "🔗",
+    colorHex: Long = 0xFF0E639C,
+  ): ProjectMeta = withContext(Dispatchers.IO) {
+    val cleanHost = hostPath.trim()
+    val hostFile = File(cleanHost)
+    require(cleanHost.isNotEmpty() && hostFile.exists() && hostFile.isDirectory) {
+      "Selected folder does not exist or is not accessible directly."
+    }
+    val existing = loadMetaList()
+    val finalName = if (NameValidator.validateProjectName(name, existing.map { it.name }) is ValidationResult.Valid) {
+      name.trim()
+    } else {
+      NameValidator.suggestUniqueProjectName(name, existing.map { it.name })
+    }
+    val now = System.currentTimeMillis()
+    val meta = ProjectMeta(
+      id = generateId(finalName),
+      name = finalName,
+      iconEmoji = iconEmoji,
+      colorHex = colorHex,
+      createdAt = now,
+      lastOpenedAt = now,
+      isLinkedFolder = true,
+      linkedHostPath = hostFile.canonicalPath,
+    )
+    projectDir(meta.id).mkdirs()
+    overlayDir(meta.id).mkdirs()
+    baselineDir(meta.id).mkdirs()
+    // Hint for git inside shared storage (symlinks & filemode unsupported on FAT/FUSE).
+    val hintFile = File(overlayDir(meta.id), "git-linked-config.txt")
+    hintFile.writeText(
+      "git config core.symlinks false\n" +
+        "git config core.filemode false\n",
+    )
     saveMetaList(existing + meta)
     meta
   }
@@ -270,6 +314,8 @@ Created in TitanCode.
       }
     } ?: throw IllegalStateException("Unable to read ZIP stream.")
 
+    require(entries.isNotEmpty()) { "ZIP archive contains no files." }
+
     val rawPairs = entries.map { it.first to it.second as ByteArray? }
     val stripped = WorkspaceRepository.stripSingleTopFolder(rawPairs)
     val wrapperFolderName = entries.firstOrNull()?.first?.substringBefore('/')?.takeIf {
@@ -332,7 +378,7 @@ Created in TitanCode.
 
     onProgress(0.15f, "Fetching repository archive...")
     for (archiveUrl in archiveCandidates) {
-      val req = Request.Builder().url(archiveUrl).header("User-Agent", "TitanCode/0.1.2").build()
+      val req = Request.Builder().url(archiveUrl).header("User-Agent", "TitanCode/0.2.0").build()
       val attempt = runCatching {
         httpClient.newCall(req).execute().use { resp ->
           if (resp.isSuccessful) resp.body?.bytes() else {
@@ -461,7 +507,48 @@ Created in TitanCode.
     val list = loadMetaList().filterNot { it.id == projectId }
     saveMetaList(list)
     projectDir(projectId).deleteRecursively()
+    overlayDir(projectId).deleteRecursively()
     baselineDir(projectId).deleteRecursively()
+  }
+
+  suspend fun softDeleteProject(projectId: String): ProjectMeta? = withContext(Dispatchers.IO) {
+    val list = loadMetaList()
+    val target = list.firstOrNull { it.id == projectId } ?: return@withContext null
+    saveMetaList(list.filterNot { it.id == projectId })
+    val trashDir = File(trashBaseDir, projectId).apply { deleteRecursively(); mkdirs() }
+    val pDir = projectDir(projectId)
+    if (pDir.exists()) pDir.renameTo(File(trashDir, "files"))
+    val oDir = overlayDir(projectId)
+    if (oDir.exists()) oDir.renameTo(File(trashDir, "overlays"))
+    val bDir = baselineDir(projectId)
+    if (bDir.exists()) bDir.renameTo(File(trashDir, "baseline"))
+    target
+  }
+
+  suspend fun restoreSoftDeletedProject(meta: ProjectMeta) = withContext(Dispatchers.IO) {
+    val trashDir = File(trashBaseDir, meta.id)
+    val files = File(trashDir, "files")
+    if (files.exists()) {
+      projectsBaseDir.mkdirs()
+      files.renameTo(projectDir(meta.id))
+    }
+    val overlays = File(trashDir, "overlays")
+    if (overlays.exists()) {
+      overlaysBaseDir.mkdirs()
+      overlays.renameTo(overlayDir(meta.id))
+    }
+    val base = File(trashDir, "baseline")
+    if (base.exists()) {
+      baselinesBaseDir.mkdirs()
+      base.renameTo(baselineDir(meta.id))
+    }
+    trashDir.deleteRecursively()
+    val list = loadMetaList().filterNot { it.id == meta.id }
+    saveMetaList(list + meta)
+  }
+
+  suspend fun purgeSoftDeletedProject(projectId: String) = withContext(Dispatchers.IO) {
+    File(trashBaseDir, projectId).deleteRecursively()
   }
 
   suspend fun updateProjectMeta(projectId: String, transform: (ProjectMeta) -> ProjectMeta): ProjectMeta? =
@@ -527,6 +614,8 @@ Created in TitanCode.
               gitBranch = obj.optString("gitBranch", "main"),
               expandedDirs = expandedSet,
               envVars = envMap,
+              isLinkedFolder = obj.optBoolean("isLinkedFolder", false),
+              linkedHostPath = obj.optString("linkedHostPath", "").takeIf { it.isNotBlank() },
             )
           )
         }
@@ -550,6 +639,10 @@ Created in TitanCode.
       val envObj = JSONObject()
       meta.envVars.forEach { (k, v) -> envObj.put(k, v) }
       obj.put("envVars", envObj)
+      obj.put("isLinkedFolder", meta.isLinkedFolder)
+      if (!meta.linkedHostPath.isNullOrBlank()) {
+        obj.put("linkedHostPath", meta.linkedHostPath)
+      }
       arr.put(obj)
     }
     metaFile.writeText(arr.toString(2))

@@ -24,6 +24,8 @@ data class ProjectMeta(
   val gitBranch: String = "main",
   val expandedDirs: Set<String> = emptySet(),
   val envVars: Map<String, String> = emptyMap(),
+  val isLinkedFolder: Boolean = false,
+  val linkedHostPath: String? = null,
 )
 
 data class ProjectSummary(
@@ -44,4 +46,12 @@ data class ZipImportReport(
   val skippedCount: Int,
   val totalBytes: Long,
   val conflictsFound: List<String> = emptyList(),
+)
+
+data class SafImportReport(
+  val project: ProjectMeta,
+  val importedCount: Int,
+  val skippedCount: Int,
+  val totalBytes: Long,
+  val skippedReasons: List<String> = emptyList(),
 )

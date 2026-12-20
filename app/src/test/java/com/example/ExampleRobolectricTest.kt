@@ -5,12 +5,12 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.projects.ProjectRepository
 import com.example.projects.ProjectTemplate
 import com.example.run.LanguagePackManager
-import com.example.run.NodeRunner
 import com.example.run.PackTier
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,72 +25,61 @@ class ExampleRobolectricTest {
   @Test
   fun `read string from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    val appName = context.getString(R.string.app_name)
-    assertEquals("TitanCode", appName)
+    assertEquals("TitanCode", context.getString(R.string.app_name))
   }
 
   @Test
-  fun `blank project starts with zero files and template project seeds starter files`() = runBlocking {
+  fun `blank project starts with zero files and supports soft delete restore`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val repo = ProjectRepository(context)
     File(context.filesDir, "titancode_projects").deleteRecursively()
     File(context.filesDir, "titancode_project_baselines").deleteRecursively()
+    File(context.filesDir, "overlays").deleteRecursively()
+    File(context.filesDir, "titancode_trash").deleteRecursively()
 
     repo.ensureInitialized()
     val blank = repo.createBlankProject("ZeroFilesApp")
-    val blankSummary = repo.listSummaries().first { it.meta.id == blank.id }
-    assertEquals(0, blankSummary.fileCount)
-    assertEquals(0, repo.projectDir(blank.id).listFiles()?.size ?: 0)
+    assertEquals(0, repo.listSummaries().first { it.meta.id == blank.id }.fileCount)
 
     val starter = repo.createTemplateProject("NodeStarter", ProjectTemplate.NODE_STARTER)
-    val starterSummary = repo.listSummaries().first { it.meta.id == starter.id }
-    assertTrue(starterSummary.fileCount >= 2)
     assertTrue(File(repo.projectDir(starter.id), "package.json").exists())
 
     val duplicated = repo.duplicateProject(starter.id)
     assertNotEquals(starter.id, duplicated.id)
     assertEquals("NodeStarter (2)", duplicated.name)
+
+    val deleted = repo.softDeleteProject(duplicated.id)
+    assertNotNull(deleted)
+    assertTrue(repo.listSummaries().none { it.meta.id == duplicated.id })
+    repo.restoreSoftDeletedProject(deleted!!)
+    assertTrue(repo.listSummaries().any { it.meta.id == duplicated.id })
   }
 
   @Test
-  fun `nodeRunner host html fixes payload handshake and covers async esm cjs regression script`() {
+  fun `linked project creates overlay dir and marks metadata`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    val runner = NodeRunner(context)
-    val regressionCode = """
-      import { readFileSync } from 'fs';
-      const big = BigInt(42) + 8n;
-      const body = JSON.stringify({ big: big.toString() });
-      const rl = require('readline').createInterface({ input: process.stdin, output: process.stdout });
-      await Promise.resolve();
-      const res = await fetch('https://example.com', { method: 'POST', body });
-      console.log(res.status, rl);
-    """.trimIndent()
-
-    val payloadJson = org.json.JSONObject()
-      .put("entryFile", "first.mjs")
-      .put("code", regressionCode)
-      .put("files", org.json.JSONObject().put("first.mjs", regressionCode))
-      .put("env", org.json.JSONObject())
-      .put("argv", org.json.JSONArray(listOf("node", "first.mjs")))
-      .put("stripTs", false)
-      .toString()
-
-    val html = runner.buildHostHtml(payloadJson)
-    // Verify Worker receives payload via postMessage({ type: "init", payload: initialPayload })
-    assertTrue(html.contains("worker.postMessage({ type: \"init\", payload: initialPayload })"))
-    // Verify attribution prefixes exist
-    assertTrue(html.contains("[user code] "))
-    assertTrue(html.contains("[TitanCode internal]"))
+    val repo = ProjectRepository(context)
+    val externalMock = File(context.cacheDir, "mock_linked_folder").apply { deleteRecursively(); mkdirs() }
+    val linked = repo.createLinkedProject("LinkedDemo", externalMock.absolutePath)
+    assertTrue(linked.isLinkedFolder)
+    assertTrue(repo.overlayDir(linked.id).exists())
+    assertTrue(File(repo.overlayDir(linked.id), "git-linked-config.txt").exists())
+    repo.deleteProject(linked.id)
+    assertFalse(repo.overlayDir(linked.id).exists())
   }
 
   @Test
-  fun `language pack manager exposes builtin downloadable and remote packs`() {
+  fun `bundled language catalog exposes 20 debian packages with no cdn urls`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val mgr = LanguagePackManager(context)
     val packs = mgr.packs.value
-    assertTrue(packs.any { it.id == "javascript" && it.tier == PackTier.BUILTIN && it.installed })
-    assertTrue(packs.any { it.id == "python" && it.tier == PackTier.DOWNLOADABLE && !it.installed })
-    assertTrue(packs.any { it.id == "rust" && it.tier == PackTier.REMOTE_ONLY })
-    assertFalse(mgr.isInstalled("python"))
+    assertEquals(20, packs.size)
+    assertTrue(packs.any { it.id == "nodejs" && it.tier == PackTier.PREINSTALLED && it.installed })
+    assertTrue(packs.any { it.id == "python3" && it.tier == PackTier.PREINSTALLED && it.installed })
+    assertTrue(packs.any { it.id == "rust" && it.tier == PackTier.OPTIONAL && !it.installed })
+    assertTrue(packs.any { it.id == "go" && it.tier == PackTier.OPTIONAL })
+    assertTrue(packs.any { it.id == "kotlin-gradle" && it.tier == PackTier.OPTIONAL })
+    assertTrue(mgr.buildInstallCommand("rust").contains("rustc"))
+    assertFalse(mgr.isInstalled("rust"))
   }
 }
