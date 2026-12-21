@@ -56,7 +56,8 @@ jobs:
           chmod +x scripts/*.sh
           bash scripts/build-native.sh app/src/main/jniLibs
           tar -C app/src/main/jniLibs -czf titan-native-arm64.tar.gz arm64-v8a
-          ls -lh titan-native-arm64.tar.gz build/native-sha256sums.txt
+          cp build/native-sha256sums.txt native-sha256sums.txt
+          ls -lh titan-native-arm64.tar.gz native-sha256sums.txt
 
       - name: Upload native libraries artifact
         uses: actions/upload-artifact@v4
@@ -64,7 +65,7 @@ jobs:
           name: titan-native
           path: |
             titan-native-arm64.tar.gz
-            build/native-sha256sums.txt
+            native-sha256sums.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -155,9 +156,14 @@ jobs:
       - name: Unpack native libraries preserving execute bits
         run: |
           set -euxo pipefail
+          ls -laR staged/native
           mkdir -p app/src/main/jniLibs
           tar -xzf staged/native/titan-native-arm64.tar.gz -C app/src/main/jniLibs
-          (cd app/src/main/jniLibs && sha256sum -c "$GITHUB_WORKSPACE/staged/native/native-sha256sums.txt")
+          SUMS_FILE="$GITHUB_WORKSPACE/staged/native/native-sha256sums.txt"
+          if [ ! -f "$SUMS_FILE" ]; then
+            SUMS_FILE="$GITHUB_WORKSPACE/staged/native/build/native-sha256sums.txt"
+          fi
+          (cd app/src/main/jniLibs && sha256sum -c "$SUMS_FILE")
           ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/rootfs/
 
       - name: Build APK
