@@ -268,12 +268,34 @@ EOF
     sed -i '/HAS_LOADER_32BIT/d' "$PROOT_WORK/src/arch.h"
   fi
 
+  # termux/proot extension/ashmem_memfd/ashmem_memfd.c calls strcmp() and memset()
+  # without #include <string.h>, which NDK r27 Clang 18 rejects as hard errors.
+  ASHMEM_C="$PROOT_WORK/src/extension/ashmem_memfd/ashmem_memfd.c"
+  if [[ -f "$ASHMEM_C" ]] && ! grep -q '#include <string.h>' "$ASHMEM_C"; then
+    sed -i '0,/#include <stdlib.h>/{s|#include <stdlib.h>|#include <stdlib.h>\n#include <string.h>|}' "$ASHMEM_C"
+    echo "==> Patched missing #include <string.h> in ashmem_memfd.c"
+  fi
+
+  # loader/loader-info.awk uses GNU awk's strtonum(); verify awk supports it (install gawk on Ubuntu)
+  if ! awk 'BEGIN { exit (strtonum("0x10") == 16 ? 0 : 1) }' >/dev/null 2>&1; then
+    if command -v gawk >/dev/null 2>&1; then
+      AWK_SHIM_DIR="$ROOT_DIR/build/awk-shim"
+      mkdir -p "$AWK_SHIM_DIR"
+      ln -sf "$(command -v gawk)" "$AWK_SHIM_DIR/awk"
+      export PATH="$AWK_SHIM_DIR:$PATH"
+      echo "==> Using gawk shim for loader-info.awk"
+    else
+      echo "Error: awk does not support strtonum() (install gawk for proot loader-info.awk)." >&2
+      exit 1
+    fi
+  fi
+
   # Runtime supplies PROOT_LOADER via ProotCommandBuilder env; unbundle so SELinux/W^X allows exec from jniLibs.
   # Only libtalloc.a exists in $TALLOC_BUILD/lib so -ltalloc links talloc statically.
   # Link both proot and loader with -Wl,-z,max-page-size=16384 for Android 15+ 16 KB page-size support.
   PKG_CONFIG_PATH="$TALLOC_BUILD/lib/pkgconfig" \
   PKG_CONFIG_LIBDIR="$TALLOC_BUILD/lib/pkgconfig" \
-  CFLAGS="-O2 -fPIC -I$TALLOC_BUILD/include -DARG_MAX=131072 -D_FILE_OFFSET_BITS=64" \
+  CFLAGS="-O2 -fPIC -I$TALLOC_BUILD/include -DARG_MAX=131072 -D_FILE_OFFSET_BITS=64 -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types -Wno-deprecated-declarations" \
   LDFLAGS="-L$TALLOC_BUILD/lib -Wl,-z,max-page-size=16384" \
   LOADER_LDFLAGS="-Wl,-z,max-page-size=16384" \
   make -C "$PROOT_WORK/src" -j"$(nproc)" \

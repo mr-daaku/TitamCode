@@ -1,4 +1,4 @@
-# TitanCode (v0.2.3)
+# TitanCode (v0.2.4)
 
 VS Code–inspired mobile code editor for Android built with **Kotlin, Jetpack Compose, and Material 3**, architected around a **single real Linux terminal** powered by a native C/JNI PTY (`libtitanpty.so`) and unprivileged `proot` + Debian 13 (`trixie`, `arm64-v8a`) with PowerShell 7 (`pwsh`) and Bash profiles.
 

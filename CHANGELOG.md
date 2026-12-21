@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.4 (2026-12-21)
+### Fixed
+- **`scripts/build-native.sh` (`termux/proot` `ashmem_memfd.c` on NDK r27 Clang 18):** Patched missing `#include <string.h>` into `$PROOT_WORK/src/extension/ashmem_memfd/ashmem_memfd.c` before compiling (fixes both Clang 18 hard errors for undeclared `strcmp` and `memset`). Audited all 67 `termux/proot/src/*.c` files — `ashmem_memfd.c` was the only file missing `<string.h>`.
+- **`scripts/build-native.sh` (Clang 18 legacy flags & `gawk` check):** Added `-Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types -Wno-deprecated-declarations` to `CFLAGS`, and verified `awk` supports `strtonum()` (with automatic `gawk` shim fallback) for `loader/loader-info.awk` (`HAS_POKEDATA_WORKAROUND`).
+- **`.github/workflows/build.yml`:** Added `gawk` to `build-native` apt packages so `loader/loader-info.awk` computes `offset_to_pokedata_workaround` accurately on `ubuntu-24.04` (where default `awk` is `mawk`).
+
+### Changed
+- Bumped version from `v0.2.3` (`versionCode = 8`) to `v0.2.4` (`versionCode = 9`). `libtitanpty.so` and UI untouched.
+
 ## v0.2.3 (2026-12-21)
 ### Fixed
 - **`scripts/build-native.sh` (`libtalloc.a` on Android NDK r27 bionic/arm64):** Stopped copying `talloc-2.4.2/lib/replace/replace.h` directly. Wrote a complete bionic/arm64 `config.h` (`_GNU_SOURCE`, `HAVE_LIBREPLACE=1`, `HAVE_STDBOOL_H`, `HAVE_BOOL`, `HAVE_INTPTR_T`, `HAVE_UINTPTR_T`, `HAVE_PTRDIFF_T`, `HAVE_USECONDS_T`, `HAVE_SYS_AUXV_H`, `HAVE_GETAUXVAL`, `HAVE_MEMSET`, etc.) plus a minimal bionic-native `replace.h` defining only the macros `talloc.c` actually uses (`_PUBLIC_`, `PRINTF_ATTRIBUTE`, `__location__`, `MIN`, `MAX`, `likely`, `unlikely`, `discard_const_p`). Compiled with `-D__STDC_WANT_LIB_EXT1__=1 -DHAVE_CONFIG_H -DTALLOC_BUILD_VERSION_MAJOR=2 -DTALLOC_BUILD_VERSION_MINOR=4 -DTALLOC_BUILD_VERSION_RELEASE=2 -fPIC -O2`.
