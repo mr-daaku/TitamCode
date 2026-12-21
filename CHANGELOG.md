@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.3 (2026-12-21)
+### Fixed
+- **`scripts/build-native.sh` (`libtalloc.a` on Android NDK r27 bionic/arm64):** Stopped copying `talloc-2.4.2/lib/replace/replace.h` directly. Wrote a complete bionic/arm64 `config.h` (`_GNU_SOURCE`, `HAVE_LIBREPLACE=1`, `HAVE_STDBOOL_H`, `HAVE_BOOL`, `HAVE_INTPTR_T`, `HAVE_UINTPTR_T`, `HAVE_PTRDIFF_T`, `HAVE_USECONDS_T`, `HAVE_SYS_AUXV_H`, `HAVE_GETAUXVAL`, `HAVE_MEMSET`, etc.) plus a minimal bionic-native `replace.h` defining only the macros `talloc.c` actually uses (`_PUBLIC_`, `PRINTF_ATTRIBUTE`, `__location__`, `MIN`, `MAX`, `likely`, `unlikely`, `discard_const_p`). Compiled with `-D__STDC_WANT_LIB_EXT1__=1 -DHAVE_CONFIG_H -DTALLOC_BUILD_VERSION_MAJOR=2 -DTALLOC_BUILD_VERSION_MINOR=4 -DTALLOC_BUILD_VERSION_RELEASE=2 -fPIC -O2`.
+- **`scripts/build-native.sh` (`libproot.so` & `libproot-loader.so` on `arm64-v8a`):** Disabled `HAS_LOADER_32BIT` in the copied `arch.h` on `arm64-v8a` (prevents `aarch64-linux-android24-clang -m32` failure), passed `LOADER_LDFLAGS="-Wl,-z,max-page-size=16384"` alongside `LDFLAGS`, verified `libtalloc.so` is absent from `readelf -d` `NEEDED` entries (confirming static `libtalloc.a` linkage), and kept `set -euxo pipefail` enabled.
+- **`.github/workflows/build.yml`:** Added `binutils` (`readelf`) to `build-native` apt packages for `proot`'s `HAS_POKEDATA_WORKAROUND` rule.
+
+### Changed
+- Bumped version from `v0.2.2` (`versionCode = 7`) to `v0.2.3` (`versionCode = 8`). `libtitanpty.so` and UI untouched.
+
 ## v0.2.2 (2026-12-21)
 ### Fixed
 - **Removed `android-actions/setup-android@v3` from `.github/workflows/build.yml`:** Fixed `"Warning: Failed to find package 'tools'"` by using the preinstalled Android SDK on `ubuntu-24.04` (`/usr/local/lib/android/sdk` / `$ANDROID_HOME`), locating `sdkmanager` (with `find` fallback), accepting licenses, installing `"platform-tools"`, `"platforms;android-35"`, `"build-tools;35.0.0"`, and `"ndk;27.2.12479018"`, and exporting `ANDROID_NDK_HOME` via `$GITHUB_ENV`. Never installs the deprecated `"tools"` package.

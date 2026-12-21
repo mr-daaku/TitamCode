@@ -127,20 +127,21 @@ for ABI in "${ABIS[@]}"; do
   cp "$PTY_BUILD/libtitanpty.so" "$ABI_OUT/libtitanpty.so"
   chmod 0755 "$ABI_OUT/libtitanpty.so"
 
-  # 2. Build static libtalloc.a directly (no waf needed) + talloc.pc
+  # 2. Build static libtalloc.a directly (no waf needed; do NOT copy lib/replace/replace.h)
   echo "==> [2/3] Building static libtalloc.a (${ABI})..."
   TALLOC_BUILD="$ROOT_DIR/build/native-talloc-${ABI}"
   rm -rf "$TALLOC_BUILD"
   mkdir -p "$TALLOC_BUILD/include" "$TALLOC_BUILD/lib/pkgconfig"
   cp "$TALLOC_SRC/talloc.h" "$TALLOC_BUILD/include/talloc.h"
-  if [[ -f "$TALLOC_SRC/lib/replace/replace.h" ]]; then
-    cp "$TALLOC_SRC/lib/replace/replace.h" "$TALLOC_BUILD/include/replace.h"
-  fi
+
   cat > "$TALLOC_BUILD/include/config.h" <<EOF
 #ifndef TITAN_TALLOC_CONFIG_H
 #define TITAN_TALLOC_CONFIG_H
+#define _GNU_SOURCE 1
+#define HAVE_LIBREPLACE 1
 #define HAVE_SYS_TYPES_H 1
 #define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_AUXV_H 1
 #define HAVE_STDLIB_H 1
 #define HAVE_STRING_H 1
 #define HAVE_STRINGS_H 1
@@ -149,18 +150,30 @@ for ABI in "${ABIS[@]}"; do
 #define HAVE_UNISTD_H 1
 #define HAVE_STDARG_H 1
 #define HAVE_STDDEF_H 1
+#define HAVE_STDIO_H 1
 #define HAVE_ERRNO_H 1
 #define HAVE_LIMITS_H 1
 #define HAVE_DLFCN_H 1
 #define HAVE_STDBOOL_H 1
+#define HAVE_BOOL 1
+#define HAVE_INTPTR_T 1
+#define HAVE_UINTPTR_T 1
+#define HAVE_PTRDIFF_T 1
+#define HAVE_USECONDS_T 1
 #define HAVE_STRERROR 1
+#define HAVE_MEMSET 1
 #define HAVE_MEMMOVE 1
+#define HAVE_MEMCPY 1
 #define HAVE_VSNPRINTF 1
 #define HAVE_SNPRINTF 1
 #define HAVE_STRNLEN 1
 #define HAVE_STRDUP 1
 #define HAVE_STRNDUP 1
 #define HAVE_VA_COPY 1
+#define HAVE_GETAUXVAL 1
+#define HAVE_USLEEP 1
+#define HAVE_VOLATILE 1
+#define HAVE_FUNCTION_MACRO 1
 #define HAVE_CONSTRUCTOR_ATTRIBUTE 1
 #define HAVE_DESTRUCTOR_ATTRIBUTE 1
 #define HAVE_VISIBILITY_ATTR 1
@@ -173,7 +186,61 @@ for ABI in "${ABIS[@]}"; do
 #endif
 EOF
 
-  "$CC" -O2 -fPIC -DHAVE_CONFIG_H -I"$TALLOC_BUILD/include" -I"$TALLOC_SRC" \
+  # Minimal bionic-native replace.h so talloc.c never triggers configure-time fallback typedefs
+  cat > "$TALLOC_BUILD/include/replace.h" <<'EOF'
+#ifndef TITAN_BIONIC_REPLACE_H
+#define TITAN_BIONIC_REPLACE_H
+#include "config.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#ifndef _PUBLIC_
+#define _PUBLIC_ __attribute__((visibility("default")))
+#endif
+#ifndef PRINTF_ATTRIBUTE
+#define PRINTF_ATTRIBUTE(a1, a2) __attribute__((format(__printf__, a1, a2)))
+#endif
+#ifndef __location__
+#define __STR(x) #x
+#define __STR2(x) __STR(x)
+#define __location__ __FILE__ ":" __STR2(__LINE__)
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef likely
+#define likely(x) __builtin_expect(!!(x), 1)
+#endif
+#ifndef unlikely
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#endif
+#ifndef discard_const_p
+#define discard_const_p(type, ptr) ((type *)((intptr_t)(ptr)))
+#endif
+#endif
+EOF
+
+  "$CC" -D__STDC_WANT_LIB_EXT1__=1 -DHAVE_CONFIG_H \
+    -DTALLOC_BUILD_VERSION_MAJOR=2 \
+    -DTALLOC_BUILD_VERSION_MINOR=4 \
+    -DTALLOC_BUILD_VERSION_RELEASE=2 \
+    -fPIC -O2 \
+    -I"$TALLOC_BUILD/include" -I"$TALLOC_SRC" \
     -c "$TALLOC_SRC/talloc.c" -o "$TALLOC_BUILD/talloc.o"
   "$AR" rcs "$TALLOC_BUILD/lib/libtalloc.a" "$TALLOC_BUILD/talloc.o"
   "$RANLIB" "$TALLOC_BUILD/lib/libtalloc.a"
@@ -196,12 +263,19 @@ EOF
   rm -rf "$PROOT_WORK"
   cp -a "$PROOT_SRC" "$PROOT_WORK"
 
+  # Android NDK aarch64 clang does not support -m32; disable 32-bit loader target on arm64-v8a
+  if [[ "$ABI" == "arm64-v8a" ]]; then
+    sed -i '/HAS_LOADER_32BIT/d' "$PROOT_WORK/src/arch.h"
+  fi
+
   # Runtime supplies PROOT_LOADER via ProotCommandBuilder env; unbundle so SELinux/W^X allows exec from jniLibs.
-  # Link with -Wl,-z,max-page-size=16384 for Android 15+ 16 KB page-size support.
+  # Only libtalloc.a exists in $TALLOC_BUILD/lib so -ltalloc links talloc statically.
+  # Link both proot and loader with -Wl,-z,max-page-size=16384 for Android 15+ 16 KB page-size support.
   PKG_CONFIG_PATH="$TALLOC_BUILD/lib/pkgconfig" \
   PKG_CONFIG_LIBDIR="$TALLOC_BUILD/lib/pkgconfig" \
   CFLAGS="-O2 -fPIC -I$TALLOC_BUILD/include -DARG_MAX=131072 -D_FILE_OFFSET_BITS=64" \
   LDFLAGS="-L$TALLOC_BUILD/lib -Wl,-z,max-page-size=16384" \
+  LOADER_LDFLAGS="-Wl,-z,max-page-size=16384" \
   make -C "$PROOT_WORK/src" -j"$(nproc)" \
     V=1 \
     CC="$CC" \
@@ -230,9 +304,16 @@ EOF
   cp "$LOADER_SRC" "$ABI_OUT/libproot-loader.so"
   chmod 0755 "$ABI_OUT/libproot.so" "$ABI_OUT/libproot-loader.so"
 
-  # Strip symbols safely (only proot & titanpty; skip loader if already tiny/custom)
+  # Strip symbols safely (skip loader so its custom freestanding layout stays untouched)
   "$STRIP" --strip-unneeded "$ABI_OUT/libtitanpty.so" || true
   "$STRIP" --strip-unneeded "$ABI_OUT/libproot.so" || true
+
+  echo "==> Verifying static talloc linkage (must NOT list libtalloc.so in NEEDED):"
+  "$READELF" -d "$ABI_OUT/libproot.so" | grep NEEDED || true
+  if "$READELF" -d "$ABI_OUT/libproot.so" | grep -q 'libtalloc\.so'; then
+    echo "Error: libproot.so dynamically depends on libtalloc.so instead of static libtalloc.a!" >&2
+    exit 1
+  fi
 
   echo "==> Verifying ELF outputs and LOAD segment alignment for ${ABI}:"
   for so in libtitanpty.so libproot.so libproot-loader.so; do

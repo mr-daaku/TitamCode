@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build make git curl tar ca-certificates pkg-config file
+            cmake ninja-build make git curl tar ca-certificates pkg-config file binutils
 
       - name: Install Android SDK packages and NDK r27
         run: |
