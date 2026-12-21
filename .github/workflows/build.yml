@@ -208,7 +208,7 @@ jobs:
             echo "ERROR: Missing Debian rootfs archive (or .part-aa) under assets/rootfs/ in $APK" >&2
             exit 1
           fi
-          if unzip -lv "$APK" | grep -E 'assets/rootfs/.*(\.tar\.xz|\.part-)' | grep -vq 'Stored'; then
+          if unzip -lv "$APK" | grep -E 'assets/rootfs/.*(\.tar\.xz|\.part-[a-zA-Z0-9]+)$' | grep -vq 'Stored'; then
             echo "ERROR: Rootfs asset was recompressed by AAPT2 instead of Stored!" >&2
             exit 1
           fi
