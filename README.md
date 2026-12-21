@@ -1,4 +1,4 @@
-# TitanCode (v0.2.0)
+# TitanCode (v0.2.1)
 
 VS Code–inspired mobile code editor for Android built with **Kotlin, Jetpack Compose, and Material 3**, architected around a **single real Linux terminal** powered by a native C/JNI PTY (`libtitanpty.so`) and unprivileged `proot` + Debian 13 (`trixie`, `arm64-v8a`) with PowerShell 7 (`pwsh`) and Bash profiles.
 
@@ -18,21 +18,23 @@ VS Code–inspired mobile code editor for Android built with **Kotlin, Jetpack C
 On a Linux machine with Android NDK r27+, CMake 3.22+, `debootstrap`, `qemu-user-static`, and `xz-utils` (or via `.github/workflows/build.yml`):
 
 ```bash
-# 1. Build libtitanpty.so + libproot.so + libproot-loader.so (16 KB aligned)
-bash scripts/build-native.sh
+# 1. Build libtitanpty.so + libproot.so + libproot-loader.so (arm64-v8a, 16 KB aligned)
+bash scripts/build-native.sh app/src/main/jniLibs
 
 # 2. Build Debian 13 (trixie) arm64 rootfs tarball + SHA-256
-sudo bash scripts/build-rootfs.sh
+sudo bash scripts/build-rootfs.sh app/src/main/assets/rootfs
 
 # 3. Assemble APK bundling native libs + rootfs
-bash scripts/build-apk.sh --artifacts artifacts/
+bash scripts/build-apk.sh
 ```
+
+> **100 MB APK Size Rule:** Full runtime APKs containing the Debian 13 rootfs and native libraries can exceed GitHub's **100 MB** per-file git limit. Do **not** commit full APKs to git — publish them via **GitHub Actions workflow artifacts** and **GitHub Releases** (automated by `.github/workflows/build.yml` on `workflow_dispatch` and `v*` tags).
 
 For an APK without bundled runtime artifacts (UI/tests only):
 ```bash
 bash scripts/build-apk.sh
 ```
-Old APKs (`apk/TitanCode-v0.1.0.apk` through `v0.1.3`) are preserved and never overwritten.
+Old APKs (`apk/TitanCode-v0.1.0.apk` through `v0.2.0`) are preserved and never overwritten.
 
 ## Diagnostics & On-Device Self-Test
 - Inside the app: open **Runtime Doctor** from the workbench or Onboarding.

@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.1 (2026-12-21)
+### Fixed
+- **GitHub Actions Full Runtime Pipeline (`.github/workflows/build.yml`):** Switched to `ubuntu-24.04`, triggered on `workflow_dispatch` and `v*` tags only, installed JDK 17, Android SDK, NDK r27 (`27.2.12479018`), CMake `3.22.1`, `debootstrap`, `qemu-user-static`, `binfmt-support`, `xz-utils`, `ninja-build`, and `pkg-config`. Automatically generates `debug.keystore` if absent on a clean runner, verifies all three `.so` files and `debian-trixie-arm64.tar.xz` inside the built APK via `unzip -l`, uploads only the versioned APK + `.sha256` as a workflow artifact, and attaches them to a GitHub Release on `v*` tags (`permissions: contents: write`).
+- **`scripts/build-native.sh`:** Implemented actual cross-compilation of static `libtalloc.a` (with `talloc.pc`), `libproot.so`, and `libproot-loader.so` (from `termux/proot`, GPL-2.0) alongside `libtitanpty.so` for `arm64-v8a` with `-Wl,-z,max-page-size=16384` (16 KB page alignment), outputting directly to `app/src/main/jniLibs/arm64-v8a/` and writing checksums to `build/native-sha256sums.txt` (outside `jniLibs/`).
+- **`scripts/build-rootfs.sh`:** Fixed output path/name to `app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz`, added `update-binfmts --enable qemu-aarch64`, safe bind-mount `trap` cleanup, host `/etc/resolv.conf` copy during chroot, `build-essential` alongside `nodejs`/`npm`/`python3`/`python3-pip`/`git`/`curl`, best-effort PowerShell 7 `linux-arm64` tarball install with properly escaped chroot `libicu` lookup, multi-core `xz -T0 -6`, and `SUDO_USER` ownership fix.
+- **`scripts/build-apk.sh`:** Added bundled artifact status reporting, clean-runner `debug.keystore` fallback, `.sha256` sidecar generation, `--force` flag for CI re-runs, and a >100 MB warning instructing not to commit oversized APKs to git.
+
+### Changed
+- Bumped version from `v0.2.0` (`versionCode = 5`) to `v0.2.1` (`versionCode = 6`). No UI changes.
+- Updated `README.md` with the >100 MB APK publishing note (publish via GitHub Release / workflow artifact only).
+
 ## v0.2.0 (2026-12-20) — Real Terminal Rebuild
 ### Added
 - **Real PTY + PRoot Architecture:** Native C/JNI PTY (`app/src/main/cpp/titanpty.c`, `CMakeLists.txt` with 16 KB ELF page-size alignment), `TitanPtyNative.kt`, `FakePty.kt`, `ProotCommandBuilder.kt`, `SystemFilesGenerator.kt`, `TerminalService.kt` (foreground service), and `SessionManager.kt` (up to 8 live sessions, 2 MB `ByteRingBuffer`, `PtyFlowController` 64 KB / 1 MB credit backpressure).

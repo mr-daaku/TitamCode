@@ -32,7 +32,7 @@ android {
     applicationId = "com.aistudio.titancode.k7m2vx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 5
+    versionCode = 6
     versionName = titanVersion
 
     buildConfigField("String", "TITAN_VERSION", "\"$titanVersion\"")

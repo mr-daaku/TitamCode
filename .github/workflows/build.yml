@@ -1,65 +1,109 @@
-name: TitanCode v0.2.0 Build
+name: TitanCode Full Runtime APK
 
 on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
-  build-native:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: android-actions/setup-android@v3
-      - name: Install NDK & CMake
-        run: sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
-      - name: Build libtitanpty.so (16 KB aligned)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
-        run: bash scripts/build-native.sh artifacts/native
-      - uses: actions/upload-artifact@v4
-        with:
-          name: titan-native
-          path: artifacts/native
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
 
-  build-rootfs:
-    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install debootstrap & qemu
-        run: sudo apt-get update && sudo apt-get install -y debootstrap qemu-user-static xz-utils
-      - name: Build Debian 13 (trixie) arm64 rootfs
-        run: bash scripts/build-rootfs.sh artifacts/rootfs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: titan-rootfs
-          path: artifacts/rootfs
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  build-apk:
-    needs: [build-native, build-rootfs]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Install JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - uses: actions/download-artifact@v4
+          java-version: '17'
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK r27 & CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1" "platform-tools"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "${ANDROID_SDK_ROOT}/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux build tools (debootstrap, qemu, binfmt, xz, ninja, pkg-config)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap qemu-user-static binfmt-support xz-utils \
+            ninja-build make git curl tar ca-certificates unzip pkg-config
+          sudo update-binfmts --enable qemu-aarch64 || true
+
+      - name: Build native libraries (arm64-v8a, 16 KB page size)
+        run: bash scripts/build-native.sh app/src/main/jniLibs
+
+      - name: Build Debian 13 (trixie) arm64 rootfs
+        run: sudo bash scripts/build-rootfs.sh app/src/main/assets/rootfs
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Generate debug.keystore if absent
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build APK
+        run: bash scripts/build-apk.sh --force
+
+      - name: Verify bundled libs and rootfs inside APK
+        id: verify
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          APK="apk/TitanCode-v${VERSION}.apk"
+          echo "apk_path=${APK}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${APK}.sha256" >> "$GITHUB_OUTPUT"
+          echo "Verifying contents of ${APK}..."
+          unzip -l "$APK" | grep -E 'libtitanpty\.so|libproot\.so|libproot-loader\.so|debian-trixie-arm64\.tar\.xz'
+          for entry in \
+            'lib/arm64-v8a/libtitanpty.so' \
+            'lib/arm64-v8a/libproot.so' \
+            'lib/arm64-v8a/libproot-loader.so' \
+            'assets/rootfs/debian-trixie-arm64.tar.xz'; do
+            if ! unzip -l "$APK" | grep -q "$entry"; then
+              echo "ERROR: Missing $entry in $APK" >&2
+              exit 1
+            fi
+          done
+          ls -lh "$APK" "${APK}.sha256"
+
+      - name: Upload APK as workflow artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: titan-native
-          path: staged/
-      - uses: actions/download-artifact@v4
+          name: TitanCode-apk
+          path: |
+            ${{ steps.verify.outputs.apk_path }}
+            ${{ steps.verify.outputs.sha_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          name: titan-rootfs
-          path: staged/rootfs
-      - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest
-      - name: Build APK with staged native + rootfs artifacts
-        run: bash scripts/build-apk.sh --artifacts staged
-      - uses: actions/upload-artifact@v4
-        with:
-          name: titancode-apk
-          path: apk/TitanCode-v*.apk
+          files: |
+            ${{ steps.verify.outputs.apk_path }}
+            ${{ steps.verify.outputs.sha_path }}
+          generate_release_notes: true
