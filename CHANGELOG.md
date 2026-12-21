@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.2 (2026-12-21)
+### Fixed
+- **Removed `android-actions/setup-android@v3` from `.github/workflows/build.yml`:** Fixed `"Warning: Failed to find package 'tools'"` by using the preinstalled Android SDK on `ubuntu-24.04` (`/usr/local/lib/android/sdk` / `$ANDROID_HOME`), locating `sdkmanager` (with `find` fallback), accepting licenses, installing `"platform-tools"`, `"platforms;android-35"`, `"build-tools;35.0.0"`, and `"ndk;27.2.12479018"`, and exporting `ANDROID_NDK_HOME` via `$GITHUB_ENV`. Never installs the deprecated `"tools"` package.
+- **Ubuntu 24.04 `apt-get` & Debian 13 (`trixie`) reliability:** Added `sudo apt-get update` immediately before every `apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive`, verified Ubuntu 24.04 package names (`debootstrap`, `qemu-user-static`, `binfmt-support`, `xz-utils`, `cmake`, `ninja-build`, `pkg-config`, `make`, `git`, `curl`, `tar`, `ca-certificates`, `file`), and updated Debian 13 PowerShell dependency install in `scripts/build-rootfs.sh` to try `libssl3t64` first (with `libssl3` fallback).
+- **Verbose error logging & artifact integrity:** Enabled `set -euxo pipefail` across `scripts/build-native.sh`, `scripts/build-rootfs.sh`, and `scripts/build-apk.sh`, ensured `chmod +x scripts/*.sh gradlew`, split CI into `build-native`, `build-rootfs`, and `build-apk` using `actions/checkout@v4`, `actions/setup-java@v4`, `actions/upload-artifact@v4`, and `actions/download-artifact@v4`, and tarred `arm64-v8a/` native outputs to preserve execute bits across artifact transfer.
+
+### Changed
+- Bumped version from `v0.2.1` (`versionCode = 6`) to `v0.2.2` (`versionCode = 7`). No UI changes.
+
 ## v0.2.1 (2026-12-21)
 ### Fixed
 - **GitHub Actions Full Runtime Pipeline (`.github/workflows/build.yml`):** Switched to `ubuntu-24.04`, triggered on `workflow_dispatch` and `v*` tags only, installed JDK 17, Android SDK, NDK r27 (`27.2.12479018`), CMake `3.22.1`, `debootstrap`, `qemu-user-static`, `binfmt-support`, `xz-utils`, `ninja-build`, and `pkg-config`. Automatically generates `debug.keystore` if absent on a clean runner, verifies all three `.so` files and `debian-trixie-arm64.tar.xz` inside the built APK via `unzip -l`, uploads only the versioned APK + `.sha256` as a workflow artifact, and attaches them to a GitHub Release on `v*` tags (`permissions: contents: write`).

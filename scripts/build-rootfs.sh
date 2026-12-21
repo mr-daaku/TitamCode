@@ -4,7 +4,7 @@
 # Requires a Linux host (or ubuntu-24.04 GitHub runner) with:
 #   debootstrap, qemu-user-static, binfmt-support, xz-utils, curl, tar.
 # Usage: sudo bash scripts/build-rootfs.sh [OUT_DIR]
-set -euo pipefail
+set -euxo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/app/src/main/assets/rootfs}"
@@ -65,10 +65,14 @@ if [[ -f /etc/resolv.conf ]]; then
 fi
 
 echo "==> [3/5] Installing core toolchain (nodejs, npm, python3, pip, git, curl, build-essential)..."
-$SUDO chroot "$ROOTFS_WORK" /bin/bash -lc "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  bash coreutils findutils grep sed gawk tar gzip xz-utils unzip zip \
-  ca-certificates curl wget git openssh-client nano less iputils-ping dnsutils \
-  build-essential python3 python3-pip python3-venv nodejs npm"
+$SUDO chroot "$ROOTFS_WORK" /bin/bash -euxc "
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    bash coreutils findutils grep sed gawk tar gzip xz-utils unzip zip \
+    ca-certificates curl wget git openssh-client nano less iputils-ping dnsutils \
+    build-essential python3 python3-pip python3-venv nodejs npm
+"
 
 # Optional PowerShell 7 (arm64 tarball from GitHub Releases; non-fatal if unavailable)
 if [[ "$INSTALL_PWSH" == "1" ]]; then
@@ -79,10 +83,14 @@ if [[ "$INSTALL_PWSH" == "1" ]]; then
   if [[ -n "$PWSH_URL" ]]; then
     echo "    Found PowerShell arm64 archive: $PWSH_URL"
     if $SUDO chroot "$ROOTFS_WORK" /bin/bash -s -- "$PWSH_URL" <<'EOF'; then
-      set -e
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
       PWSH_URL="$1"
+      apt-get update
       ICU_PKG="$(apt-cache search '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -n 1 || true)"
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgcc-s1 libssl3 zlib1g libstdc++6 ${ICU_PKG:+"$ICU_PKG"} || true
+      apt-get install -y --no-install-recommends libgcc-s1 libssl3t64 zlib1g libstdc++6 ${ICU_PKG:+"$ICU_PKG"} \
+        || apt-get install -y --no-install-recommends libgcc-s1 libssl3 zlib1g libstdc++6 ${ICU_PKG:+"$ICU_PKG"} \
+        || true
       curl -fsSL "$PWSH_URL" -o /tmp/powershell.tar.gz
       mkdir -p /opt/microsoft/powershell/7
       tar -xzf /tmp/powershell.tar.gz -C /opt/microsoft/powershell/7

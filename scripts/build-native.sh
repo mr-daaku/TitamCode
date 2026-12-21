@@ -4,7 +4,7 @@
 # Requires: ANDROID_NDK_HOME (r27+), cmake (3.22+), ninja, git, curl, make, tar.
 # Usage: bash scripts/build-native.sh [OUT_DIR]
 #   OUT_DIR defaults to app/src/main/jniLibs (writes <OUT_DIR>/<abi>/*.so).
-set -euo pipefail
+set -euxo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/app/src/main/jniLibs}"

@@ -10,10 +10,101 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
+      - name: Install host build tools (apt)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build make git curl tar ca-certificates pkg-config file
+
+      - name: Install Android SDK packages and NDK r27
+        run: |
+          set -euxo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager at: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Build libtitanpty.so, libproot.so, libproot-loader.so (arm64-v8a, 16 KB page size)
+        run: |
+          set -euxo pipefail
+          chmod +x scripts/*.sh
+          bash scripts/build-native.sh app/src/main/jniLibs
+          tar -C app/src/main/jniLibs -czf titan-native-arm64.tar.gz arm64-v8a
+          ls -lh titan-native-arm64.tar.gz build/native-sha256sums.txt
+
+      - name: Upload native libraries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-native
+          path: |
+            titan-native-arm64.tar.gz
+            build/native-sha256sums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  build-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install debootstrap, qemu-user-static, binfmt-support, xz-utils
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap qemu-user-static binfmt-support xz-utils curl tar ca-certificates
+          sudo update-binfmts --enable qemu-aarch64 || true
+
+      - name: Build Debian 13 (trixie) arm64 rootfs
+        run: |
+          set -euxo pipefail
+          chmod +x scripts/*.sh
+          sudo bash scripts/build-rootfs.sh app/src/main/assets/rootfs
+          ls -lh app/src/main/assets/rootfs/
+
+      - name: Upload rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-rootfs
+          path: |
+            app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz
+            app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  build-apk:
+    needs: [build-native, build-rootfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,35 +115,55 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK r27 & CMake
+      - name: Install Android SDK packages and NDK r27
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1" "platform-tools"
-          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "${ANDROID_SDK_ROOT}/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+          set -euxo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager at: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-      - name: Install Linux build tools (debootstrap, qemu, binfmt, xz, ninja, pkg-config)
+      - name: Download native libraries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: titan-native
+          path: staged/native
+
+      - name: Download rootfs artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: titan-rootfs
+          path: app/src/main/assets/rootfs
+
+      - name: Unpack native libraries preserving execute bits
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            debootstrap qemu-user-static binfmt-support xz-utils \
-            ninja-build make git curl tar ca-certificates unzip pkg-config
-          sudo update-binfmts --enable qemu-aarch64 || true
+          set -euxo pipefail
+          mkdir -p app/src/main/jniLibs
+          tar -xzf staged/native/titan-native-arm64.tar.gz -C app/src/main/jniLibs
+          (cd app/src/main/jniLibs && sha256sum -c "$GITHUB_WORKSPACE/staged/native/native-sha256sums.txt")
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/rootfs/
 
-      - name: Build native libraries (arm64-v8a, 16 KB page size)
-        run: bash scripts/build-native.sh app/src/main/jniLibs
-
-      - name: Build Debian 13 (trixie) arm64 rootfs
-        run: sudo bash scripts/build-rootfs.sh app/src/main/assets/rootfs
-
-      - name: Make Gradle wrapper executable
-        run: chmod +x gradlew
-
-      - name: Generate debug.keystore if absent
+      - name: Build APK
         run: |
+          set -euxo pipefail
+          chmod +x gradlew scripts/*.sh
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -64,13 +175,12 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-
-      - name: Build APK
-        run: bash scripts/build-apk.sh --force
+          bash scripts/build-apk.sh --force
 
       - name: Verify bundled libs and rootfs inside APK
         id: verify
         run: |
+          set -euxo pipefail
           VERSION="$(tr -d '[:space:]' < VERSION)"
           APK="apk/TitanCode-v${VERSION}.apk"
           echo "apk_path=${APK}" >> "$GITHUB_OUTPUT"

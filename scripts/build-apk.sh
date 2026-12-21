@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds TitanCode APK and stores it at apk/TitanCode-v<VERSION>.apk without overwriting old APKs.
 # Usage: bash scripts/build-apk.sh [--artifacts <dir>] [--force]
-set -euo pipefail
+set -euxo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
