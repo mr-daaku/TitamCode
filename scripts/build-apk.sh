@@ -62,10 +62,17 @@ for so in libtitanpty.so libproot.so libproot-loader.so; do
     echo "    [MISSING] app/src/main/jniLibs/arm64-v8a/$so"
   fi
 done
-if [[ -s "app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz" ]]; then
-  echo "    [OK] app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz ($(du -h "app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz" | awk '{print $1}'))"
-else
-  echo "    [MISSING] app/src/main/assets/rootfs/debian-trixie-arm64.tar.xz"
+ROOTFS_ASSET_DIR="app/src/main/assets/rootfs"
+HAS_ROOTFS_BEFORE=0
+if [[ -d "$ROOTFS_ASSET_DIR" ]]; then
+  if ls "$ROOTFS_ASSET_DIR"/*.tar.xz "$ROOTFS_ASSET_DIR"/*.part-* >/dev/null 2>&1; then
+    HAS_ROOTFS_BEFORE=1
+    echo "    [OK] Rootfs assets staged BEFORE Gradle:"
+    ls -lh "$ROOTFS_ASSET_DIR"
+  fi
+fi
+if [[ "$HAS_ROOTFS_BEFORE" -eq 0 ]]; then
+  echo "    [MISSING] $ROOTFS_ASSET_DIR/debian-trixie-arm64.tar.xz (or .part-*)"
 fi
 
 # Ensure clean CI runners have a valid debug keystore if building debug
@@ -99,6 +106,18 @@ fi
 
 cp "$APK_SRC" "$TARGET"
 (cd apk && sha256sum "$(basename "$TARGET")" > "$(basename "$TARGET").sha256")
+
+if command -v unzip >/dev/null 2>&1; then
+  echo "==> Checking rootfs entries inside $TARGET:"
+  if unzip -l "$TARGET" | grep rootfs; then
+    unzip -lv "$TARGET" | grep rootfs || true
+  elif [[ "$HAS_ROOTFS_BEFORE" -eq 1 ]]; then
+    echo "Error: rootfs was staged in $ROOTFS_ASSET_DIR before Gradle but is MISSING inside $TARGET!" >&2
+    exit 1
+  else
+    echo "    (none bundled in this APK)"
+  fi
+fi
 
 APK_BYTES="$(wc -c < "$TARGET")"
 APK_HUMAN="$(du -h "$TARGET" | awk '{print $1}')"

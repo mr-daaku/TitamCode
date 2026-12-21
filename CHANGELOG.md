@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.5 (2026-12-21)
+### Fixed
+- **Automatic first-launch rootfs install & visible progress overlay (`WorkbenchViewModel.kt`, `MainActivity.kt`, `OnboardingAndDoctorScreens.kt`):** On launch (including upgrades where `onboardingCompleted` is already `true`), if the Debian 13 rootfs is not yet installed and a bundled archive is detected in `assets/rootfs/`, TitanCode automatically begins extracting it and displays `RuntimeInstallOverlay` with live progress bar, MB count, ETA, current file, recent log lines, `Details & Logs`, and `Cancel`.
+- **`RuntimeInstaller.kt` (silent errors, split-part assets, logging, merged-`/usr` symlinks):**
+  - Streams bundled archives via `assets.open()` with live copy/join progress and probes `openFd()` strictly for diagnostic size logging.
+  - Supports joining split parts (`*.part-aa`, `part-ab`, ...) sequentially into a single archive at install time in addition to single `.tar.xz`/`.tar.gz`/`.tar` archives.
+  - Writes timestamped step-by-step logs to `filesDir/logs/runtime-install.log` (live `installLogs` StateFlow + full `readInstallLogText()`), persists `last_install_error.txt` on any `Throwable` instead of swallowing exceptions, and guards against concurrent duplicate installs.
+  - Switched `resolveSafeTarTarget()` and `validateSymlinkTarget()` to lexical `java.nio.file.Path.normalize()` so Debian 13 merged-`/usr` absolute symlinks (e.g., `bin -> /usr/bin`) never falsely resolve against the Android host filesystem and throw `SecurityException`. Also fixed root dotfile handling (`entry.name.removePrefix("./")`).
+- **Runtime Doctor (`RuntimeCore.kt`, `OnboardingAndDoctorScreens.kt`):** Shows exact bundled asset info, real `lastInstallError` text (never just `"Not installed"`), an **`Install runtime now`** button with live progress/cancel, a scrollable monospace live **Install log** console, and a **`Copy log`** button. Fixed `repairRuntime()` to report real failure reasons instead of `"Runtime repair finished"`.
+- **Asset packaging & CI verification (`app/build.gradle.kts`, `scripts/build-apk.sh`, `.github/workflows/build.yml`):** Added `androidResources { noCompress += listOf("xz", "gz", "tar", "part-aa".."part-aj") }`. Both `build-apk.sh` and CI now verify rootfs staging before Gradle, print `unzip -l` / `unzip -lv | grep rootfs`, and fail the build if the rootfs asset is missing or recompressed.
+
+### Changed
+- Bumped version from `v0.2.4` (`versionCode = 9`) to `v0.2.5` (`versionCode = 10`).
+
 ## v0.2.4 (2026-12-21)
 ### Fixed
 - **`scripts/build-native.sh` (`termux/proot` `ashmem_memfd.c` on NDK r27 Clang 18):** Patched missing `#include <string.h>` into `$PROOT_WORK/src/extension/ashmem_memfd/ashmem_memfd.c` before compiling (fixes both Clang 18 hard errors for undeclared `strcmp` and `memset`). Audited all 67 `termux/proot/src/*.c` files — `ashmem_memfd.c` was the only file missing `<string.h>`.

@@ -192,17 +192,26 @@ jobs:
           echo "apk_path=${APK}" >> "$GITHUB_OUTPUT"
           echo "sha_path=${APK}.sha256" >> "$GITHUB_OUTPUT"
           echo "Verifying contents of ${APK}..."
-          unzip -l "$APK" | grep -E 'libtitanpty\.so|libproot\.so|libproot-loader\.so|debian-trixie-arm64\.tar\.xz'
+          unzip -l "$APK" | grep rootfs
+          unzip -lv "$APK" | grep rootfs
+          unzip -l "$APK" | grep -E 'libtitanpty\.so|libproot\.so|libproot-loader\.so'
           for entry in \
             'lib/arm64-v8a/libtitanpty.so' \
             'lib/arm64-v8a/libproot.so' \
-            'lib/arm64-v8a/libproot-loader.so' \
-            'assets/rootfs/debian-trixie-arm64.tar.xz'; do
+            'lib/arm64-v8a/libproot-loader.so'; do
             if ! unzip -l "$APK" | grep -q "$entry"; then
               echo "ERROR: Missing $entry in $APK" >&2
               exit 1
             fi
           done
+          if ! unzip -l "$APK" | grep -qE 'assets/rootfs/.*(\.tar\.xz|\.part-aa)$'; then
+            echo "ERROR: Missing Debian rootfs archive (or .part-aa) under assets/rootfs/ in $APK" >&2
+            exit 1
+          fi
+          if unzip -lv "$APK" | grep -E 'assets/rootfs/.*(\.tar\.xz|\.part-)' | grep -vq 'Stored'; then
+            echo "ERROR: Rootfs asset was recompressed by AAPT2 instead of Stored!" >&2
+            exit 1
+          fi
           ls -lh "$APK" "${APK}.sha256"
 
       - name: Upload APK as workflow artifact

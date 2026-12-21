@@ -42,8 +42,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.projects.DesktopScreen
 import com.example.run.SettingsSidebarView
 import com.example.runtime.RuntimeDoctor
+import com.example.runtime.RuntimeState
 import com.example.ui.DoctorScreenDialog
 import com.example.ui.OnboardingScreen
+import com.example.ui.RuntimeInstallOverlay
 import com.example.ui.theme.TitanCodeTheme
 import com.example.ui.theme.TitanSplashScreen
 import com.example.ui.theme.TitanTheme
@@ -61,6 +63,7 @@ class MainActivity : ComponentActivity() {
       val state by workbenchViewModel.uiState.collectAsState()
       val settings by workbenchViewModel.settings.collectAsState()
       val runtimeState by workbenchViewModel.runtimeState.collectAsState()
+      val installLogs by workbenchViewModel.installLogs.collectAsState()
       var showSplash by remember { mutableStateOf(true) }
 
       LaunchedEffect(Unit) {
@@ -190,11 +193,26 @@ class MainActivity : ComponentActivity() {
             }
           }
 
+          val installingState = runtimeState as? RuntimeState.Installing
+          if (installingState != null && !state.doctorOpen && settings.onboardingCompleted) {
+            RuntimeInstallOverlay(
+              progress = installingState.progress,
+              installLogs = installLogs,
+              onOpenDoctor = { workbenchViewModel.openDoctor() },
+              onCancel = { workbenchViewModel.cancelRuntimeInstall() },
+            )
+          }
+
           if (state.doctorOpen && state.doctorReport != null) {
             DoctorScreenDialog(
               report = state.doctorReport!!,
+              runtimeState = runtimeState,
+              installLogs = installLogs,
               envKeys = (settings.envVars.keys + (state.activeProject?.envVars?.keys ?: emptySet())).sorted(),
               onRefresh = { workbenchViewModel.refreshDoctor() },
+              onInstallRuntimeNow = { workbenchViewModel.startRuntimeInstall() },
+              onCancelInstall = { workbenchViewModel.cancelRuntimeInstall() },
+              onGetFullInstallLog = { workbenchViewModel.getInstallLogText() },
               onRepairRuntime = { workbenchViewModel.repairRuntime() },
               onResetRuntime = { workbenchViewModel.resetRuntime() },
               onShowToast = { workbenchViewModel.showToast(it) },

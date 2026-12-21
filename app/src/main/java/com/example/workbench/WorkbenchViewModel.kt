@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -189,6 +190,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     .stateIn(viewModelScope, SharingStarted.Eagerly, TitanSettings())
 
   val runtimeState: StateFlow<RuntimeState> = runtimeInstaller.state
+  val installLogs: StateFlow<List<String>> = runtimeInstaller.installLogs
   val terminalOutputEvents: SharedFlow<PtyOutputChunk> = sessionManager.outputEvents
 
   private val _uiState = MutableStateFlow(WorkbenchUiState())
@@ -204,6 +206,12 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
       projectRepo.ensureInitialized()
       refreshProjectsList()
       refreshDoctor()
+      // Auto-install bundled Debian rootfs on first launch (or upgrade from unbundled APK)
+      val initial = withContext(Dispatchers.IO) { runtimeInstaller.computeInitialState() }
+      if (initial is RuntimeState.NotInstalled && !runtimeInstaller.isInstalling()) {
+        runtimeInstaller.appendLog("First launch detected with bundled rootfs asset — starting automatic install.")
+        startRuntimeInstall()
+      }
     }
     viewModelScope.launch {
       settings.collectLatest { st ->
@@ -270,7 +278,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch(Dispatchers.IO) {
       val res = runtimeInstaller.installFromBundledAsset()
       res.onSuccess { showToast("Linux runtime installed") }
-        .onFailure { showToast("Runtime setup: ${it.message}") }
+        .onFailure { showToast("Runtime setup failed: ${it.message ?: "see Doctor log"}") }
       refreshDoctor()
     }
   }
@@ -279,13 +287,17 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     runtimeInstaller.cancel()
   }
 
+  fun getInstallLogText(): String = runtimeInstaller.readInstallLogText()
+
   fun repairRuntime() {
     viewModelScope.launch(Dispatchers.IO) {
       val ok = runtimeInstaller.hasBundledRootfsAsset()
       if (ok) {
-        runtimeInstaller.installFromBundledAsset()
-        showToast("Runtime repair finished")
+        val res = runtimeInstaller.installFromBundledAsset()
+        res.onSuccess { showToast("Runtime repair succeeded") }
+          .onFailure { showToast("Runtime repair failed: ${it.message ?: "see Doctor log"}") }
       } else {
+        runtimeInstaller.appendLog("Repair requested, but no bundled rootfs asset was found in assets/rootfs/.")
         showToast("No bundled rootfs in this build — see Doctor instructions")
       }
       refreshDoctor()

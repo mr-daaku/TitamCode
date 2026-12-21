@@ -142,6 +142,9 @@ data class DoctorReport(
   val lastProotError: String?,
   val phantomGuide: PhantomProcessGuide,
   val checks: List<SelfTestCheck>,
+  val bundledRootfsInfo: String = "none",
+  val lastInstallError: String? = null,
+  val installLogPath: String? = null,
 ) {
   /**
    * Generates a shareable plain-text diagnostics report, guaranteeing no env secret values leak (T31, T34).
@@ -153,10 +156,17 @@ data class DoctorReport(
     appendLine("Android SDK: $androidSdk | Page size: ${pageSizeBytes / 1024} KB")
     appendLine("Free space: ${freeSpaceMb} MB")
     appendLine("libtitanpty.so loaded: $ptyLibLoaded | libproot.so bundled: $prootBundled")
+    appendLine("Bundled rootfs asset: $bundledRootfsInfo")
     appendLine("Rootfs installed: $rootfsInstalled (version: ${rootfsVersion ?: "none"})")
     appendLine("Seccomp disabled (PROOT_NO_SECCOMP=1): $noSeccompMode")
     appendLine("PowerShell 7 available: $pwshAvailable")
     appendLine("DNS servers: ${if (dnsServers.isEmpty()) "NONE (${dnsWarning ?: "check network"})" else dnsServers.joinToString(", ")}")
+    if (!lastInstallError.isNullOrBlank()) {
+      appendLine("Last install error: $lastInstallError")
+    }
+    if (!installLogPath.isNullOrBlank()) {
+      appendLine("Install log file: $installLogPath")
+    }
     if (!lastProotError.isNullOrBlank()) {
       appendLine("Last proot error: $lastProotError")
     }
@@ -237,9 +247,25 @@ object RuntimeDoctor {
     val prootBundled = installer.prootBinaryFile().exists() && installer.loaderBinaryFile().exists()
     val ptyLoaded = TitanPtyNative.isNativeAvailable
     val rootfsOk = meta != null && installer.debianDir.exists() && File(installer.debianDir, "bin").exists()
+    val bundledInfo = installer.bundledAssetSummary()
+    val lastInstallErr = installer.readLastInstallError()
+    val installLogPath = installer.installLogFile.absolutePath
     val dns = SystemFilesGenerator.readAndroidDnsServers(context)
     val resolvCheck = SystemFilesGenerator.buildResolvConf(dns)
     val pageSize = detectPageSizeBytes()
+
+    val rootfsOutput = when {
+      rootfsOk -> "Installed (v${meta?.rootfsVersion})"
+      !lastInstallErr.isNullOrBlank() -> "Install failed: ${lastInstallErr.lineSequence().firstOrNull().orEmpty()}"
+      bundledInfo != "none" -> "Not installed — bundled asset found: $bundledInfo"
+      else -> "Not installed (no archive found in assets/rootfs/)"
+    }
+    val rootfsAdvice = when {
+      rootfsOk -> null
+      !lastInstallErr.isNullOrBlank() -> "Review the install log below, tap 'Copy log' to share, or tap 'Install runtime now' to retry."
+      bundledInfo != "none" -> "Tap 'Install runtime now' below to extract the bundled Debian 13 rootfs."
+      else -> "Build with .github/workflows/build.yml or scripts/build-rootfs.sh."
+    }
 
     val checks = listOf(
       SelfTestCheck(
@@ -267,8 +293,8 @@ object RuntimeDoctor {
         id = "rootfs",
         label = "Debian 13 rootfs",
         passed = rootfsOk,
-        output = if (rootfsOk) "Installed (v${meta?.rootfsVersion})" else "Not installed",
-        advice = if (!rootfsOk) "Install rootfs from Settings → Runtime or attach CI rootfs artifact." else null,
+        output = rootfsOutput,
+        advice = rootfsAdvice,
       ),
       SelfTestCheck(
         id = "dns",
@@ -310,6 +336,9 @@ object RuntimeDoctor {
       lastProotError = meta?.lastProotError,
       phantomGuide = phantomProcessGuideForSdk(sdk),
       checks = checks,
+      bundledRootfsInfo = bundledInfo,
+      lastInstallError = lastInstallErr,
+      installLogPath = installLogPath,
     )
   }
 }

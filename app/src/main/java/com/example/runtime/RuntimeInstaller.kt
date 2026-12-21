@@ -1,6 +1,7 @@
 package com.example.runtime
 
 import android.content.Context
+import android.os.Build
 import android.os.StatFs
 import android.system.Os
 import kotlinx.coroutines.Dispatchers
@@ -15,8 +16,12 @@ import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class RuntimeMetadata(
@@ -50,6 +55,14 @@ data class InstallProgress(
     get() = if (totalBytes > 0L) (bytesExtracted.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
 }
 
+data class BundledRootfsPlan(
+  val assetParts: List<String>,
+  val outputArchiveName: String,
+  val version: String,
+  val shaAssetName: String?,
+  val isSplit: Boolean,
+)
+
 sealed interface RuntimeState {
   data object NotInstalled : RuntimeState
   data object MissingArtifacts : RuntimeState
@@ -60,8 +73,8 @@ sealed interface RuntimeState {
 
 /**
  * Atomic, resumable, SHA-256-verified Debian rootfs installer & self-tester (Section 4.3, T01-T03).
- * Uses Apache commons-compress + xz with strict path-traversal and symlink-escape protection.
- * Preserves /workspace, /root, /home, and /usr/local/lib/titan-user across runtime upgrades.
+ * Supports both single archives (debian-trixie-arm64.tar.xz) and split parts (rootfs.tar.xz.part-aa, ...).
+ * Logs every step to filesDir/logs/runtime-install.log and persists the last error for Runtime Doctor.
  */
 class RuntimeInstaller(
   private val context: Context? = null,
@@ -73,8 +86,17 @@ class RuntimeInstaller(
   val debianDir: File get() = File(rootfsParentDir, "debian")
   val metadataFile: File get() = File(rootfsParentDir, "runtime.json")
   private val checkpointFile: File get() = File(rootfsParentDir, ".install_checkpoint.json")
+  private val lastErrorFile: File get() = File(rootfsParentDir, "last_install_error.txt")
+
+  val logDir: File get() = File(context?.filesDir ?: rootfsParentDir, "logs")
+  val installLogFile: File get() = File(logDir, "runtime-install.log")
 
   private val cancelFlag = AtomicBoolean(false)
+  private val installingGuard = AtomicBoolean(false)
+  private val logLock = Any()
+
+  private val _installLogs = MutableStateFlow(loadRecentLogLines())
+  val installLogs: StateFlow<List<String>> = _installLogs.asStateFlow()
 
   private val _state = MutableStateFlow(computeInitialState())
   val state: StateFlow<RuntimeState> = _state.asStateFlow()
@@ -87,17 +109,142 @@ class RuntimeInstaller(
   fun hasNativeBinaries(): Boolean =
     prootBinaryFile().exists() && loaderBinaryFile().exists() && TitanPtyNative.isNativeAvailable
 
-  fun hasBundledRootfsAsset(): Boolean {
-    val ctx = context ?: return false
-    return runCatching {
-      ctx.assets.list("rootfs")?.any { it.endsWith(".tar.xz") || it.endsWith(".tar.gz") || it.endsWith(".tar") } == true
-    }.getOrDefault(false)
+  fun isInstalling(): Boolean = installingGuard.get()
+
+  private fun loadRecentLogLines(maxLines: Int = MAX_MEMORY_LOG_LINES): List<String> = runCatching {
+    if (!installLogFile.exists()) return emptyList()
+    installLogFile.readLines().takeLast(maxLines)
+  }.getOrDefault(emptyList())
+
+  fun appendLog(message: String) {
+    val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+    val line = "[$stamp] $message"
+    synchronized(logLock) {
+      runCatching {
+        logDir.mkdirs()
+        if (installLogFile.exists() && installLogFile.length() > MAX_LOG_FILE_BYTES) {
+          val kept = installLogFile.readLines().takeLast(400)
+          installLogFile.writeText(kept.joinToString("\n") + "\n")
+        }
+        installLogFile.appendText(line + "\n")
+      }
+      val updated = (_installLogs.value + line).takeLast(MAX_MEMORY_LOG_LINES)
+      _installLogs.value = updated
+    }
   }
+
+  fun readInstallLogText(): String = synchronized(logLock) {
+    if (!installLogFile.exists()) {
+      return "No runtime install log recorded yet.\nExpected log file: ${installLogFile.absolutePath}"
+    }
+    runCatching { installLogFile.readText() }
+      .getOrElse { "Failed to read ${installLogFile.absolutePath}: ${it.message}" }
+  }
+
+  fun readLastInstallError(): String? = runCatching {
+    if (!lastErrorFile.exists()) return null
+    lastErrorFile.readText().trim().takeIf { it.isNotEmpty() }
+  }.getOrNull()
+
+  private fun saveLastInstallError(detail: String) {
+    runCatching {
+      rootfsParentDir.mkdirs()
+      lastErrorFile.writeText(detail)
+    }
+  }
+
+  private fun clearLastInstallError() {
+    runCatching { lastErrorFile.delete() }
+  }
+
+  fun listRootfsAssetEntries(): List<String> {
+    val ctx = context ?: return emptyList()
+    return runCatching { ctx.assets.list("rootfs").orEmpty().sorted() }
+      .onFailure { appendLog("assets.list(\"rootfs\") failed: ${it::class.java.simpleName}: ${it.message}") }
+      .getOrDefault(emptyList())
+  }
+
+  fun resolveBundledAssetPlan(): BundledRootfsPlan? {
+    val entries = listRootfsAssetEntries()
+    if (entries.isEmpty()) return null
+
+    // 1. Prefer split parts if present (e.g. rootfs.tar.xz.part-aa, debian-trixie-arm64.tar.xz.part-aa)
+    val partFiles = entries.filter { name ->
+      val lower = name.lowercase(Locale.US)
+      lower.contains(".part-") && !lower.endsWith(".sha256")
+    }.sorted()
+
+    if (partFiles.isNotEmpty()) {
+      val baseArchive = partFiles.first().substringBefore(".part-")
+      val matchedParts = partFiles.filter { it.substringBefore(".part-") == baseArchive }.sorted()
+      val shaAsset = entries.firstOrNull { it == "$baseArchive.sha256" || it == "rootfs.sha256" }
+      val version = stripArchiveExtensions(baseArchive)
+      return BundledRootfsPlan(
+        assetParts = matchedParts,
+        outputArchiveName = baseArchive,
+        version = version,
+        shaAssetName = shaAsset,
+        isSplit = true,
+      )
+    }
+
+    // 2. Single archive file
+    val singleArchive = entries.firstOrNull { name ->
+      val lower = name.lowercase(Locale.US)
+      lower.endsWith(".tar.xz") || lower.endsWith(".txz") ||
+        lower.endsWith(".tar.gz") || lower.endsWith(".tgz") || lower.endsWith(".tar")
+    } ?: return null
+
+    val shaAsset = entries.firstOrNull { it == "$singleArchive.sha256" || it == "rootfs.sha256" }
+    return BundledRootfsPlan(
+      assetParts = listOf(singleArchive),
+      outputArchiveName = singleArchive,
+      version = stripArchiveExtensions(singleArchive),
+      shaAssetName = shaAsset,
+      isSplit = false,
+    )
+  }
+
+  private fun probeAssetLength(assetPath: String): Long {
+    val ctx = context ?: return -1L
+    return try {
+      ctx.assets.openFd(assetPath).use { it.length }
+    } catch (e: Exception) {
+      appendLog("openFd($assetPath) unavailable (${e.message}); falling back to assets.open() stream")
+      -1L
+    }
+  }
+
+  fun bundledAssetSummary(): String {
+    val plan = resolveBundledAssetPlan() ?: return "none"
+    val totalBytes = plan.assetParts.map { probeAssetLengthQuiet("rootfs/$it") }.takeIf { it.all { sz -> sz > 0L } }?.sum()
+    val sizeSuffix = totalBytes?.let { " (${it / (1024L * 1024L)} MB)" } ?: " (size unknown / compressed)"
+    return if (plan.isSplit) {
+      "${plan.outputArchiveName} — ${plan.assetParts.size} parts (${plan.assetParts.first()}..${plan.assetParts.last()})$sizeSuffix"
+    } else {
+      "${plan.outputArchiveName}$sizeSuffix"
+    }
+  }
+
+  private fun probeAssetLengthQuiet(assetPath: String): Long {
+    val ctx = context ?: return -1L
+    return runCatching { ctx.assets.openFd(assetPath).use { it.length } }.getOrDefault(-1L)
+  }
+
+  fun hasBundledRootfsAsset(): Boolean = resolveBundledAssetPlan() != null
 
   fun computeInitialState(): RuntimeState {
     val meta = readMetadata()
     if (meta != null && debianDir.exists() && File(debianDir, "bin").exists()) {
       return RuntimeState.Installed(meta)
+    }
+    val prevErr = readLastInstallError()
+    if (!prevErr.isNullOrBlank()) {
+      return RuntimeState.Failed(
+        message = prevErr.lineSequence().firstOrNull().orEmpty().ifBlank { prevErr },
+        advice = "Open Runtime Doctor for full logs and tap 'Install runtime now'.",
+        canResume = checkpointFile.exists(),
+      )
     }
     return if (hasBundledRootfsAsset()) RuntimeState.NotInstalled else RuntimeState.MissingArtifacts
   }
@@ -137,6 +284,7 @@ class RuntimeInstaller(
   fun hasPendingResume(): Boolean = checkpointFile.exists()
 
   fun cancel() {
+    appendLog("Install cancellation requested by user.")
     cancelFlag.set(true)
   }
 
@@ -156,40 +304,162 @@ class RuntimeInstaller(
     resume: Boolean = false,
     onProgress: (InstallProgress) -> Unit = {},
   ): Result<RuntimeMetadata> = withContext(Dispatchers.IO) {
-    val ctx = context ?: return@withContext Result.failure(IllegalStateException("Context required for asset install"))
-    val entries = runCatching { ctx.assets.list("rootfs").orEmpty().toList() }.getOrDefault(emptyList())
-    val assetName = entries.firstOrNull {
-      it.endsWith(".tar.xz") || it.endsWith(".tar.gz") || it.endsWith(".tar")
-    } ?: return@withContext Result.failure(IllegalStateException("No bundled rootfs archive in assets/rootfs/"))
+    if (!installingGuard.compareAndSet(false, true)) {
+      val msg = "Runtime install is already running."
+      appendLog(msg)
+      return@withContext Result.failure(IllegalStateException(msg))
+    }
 
-    val shaAssetName = entries.firstOrNull { it == "$assetName.sha256" || it == "rootfs.sha256" }
-    val expectedSha = shaAssetName?.let { name ->
-      runCatching {
-        ctx.assets.open("rootfs/$name").bufferedReader().use { it.readText().trim().split(Regex("\\s+")).firstOrNull().orEmpty() }
-      }.getOrDefault("")
-    }.orEmpty()
-
-    val tempArchive = File(ctx.cacheDir, assetName)
+    var tempArchive: File? = null
     try {
-      ctx.assets.open("rootfs/$assetName").use { input ->
-        tempArchive.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+      cancelFlag.set(false)
+      clearLastInstallError()
+      appendLog("=== Starting bundled runtime install (resume=$resume) ===")
+      appendLog("Device: SDK ${Build.VERSION.SDK_INT}, ABIs=${Build.SUPPORTED_ABIS?.joinToString(",")}")
+      appendLog("Target rootfsParentDir: ${rootfsParentDir.absolutePath}")
+      appendLog("Free storage: ${freeSpaceBytes() / (1024L * 1024L)} MB")
+
+      val ctx = context ?: failWith("Context required for bundled asset install", "Internal error: context missing.")
+      val entries = listRootfsAssetEntries()
+      appendLog("assets/rootfs/ entries (${entries.size}): ${entries.joinToString(", ").ifBlank { "<empty>" }}")
+
+      val plan = resolveBundledAssetPlan()
+        ?: return@withContext failInstall(
+          "No bundled rootfs archive found in assets/rootfs/ (entries: ${entries.ifEmpty { listOf("empty") }})",
+          "Rebuild the APK with debian-trixie-arm64.tar.xz (or .part-aa...) in app/src/main/assets/rootfs/.",
+        )
+
+      appendLog("Resolved plan: output=${plan.outputArchiveName}, version=${plan.version}, split=${plan.isSplit}, parts=${plan.assetParts}")
+
+      val expectedSha = plan.shaAssetName?.let { name ->
+        runCatching {
+          ctx.assets.open("rootfs/$name").bufferedReader().use {
+            it.readText().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+          }
+        }.onFailure {
+          appendLog("Warning: failed reading sha256 asset rootfs/$name: ${it.message}")
+        }.getOrDefault("")
+      }.orEmpty()
+      appendLog("SHA-256 asset: ${plan.shaAssetName ?: "none"} (expected=${expectedSha.take(16).ifBlank { "<none>" }})")
+
+      val partSizes = plan.assetParts.map { probeAssetLength("rootfs/$it") }
+      val knownTotalBytes = if (partSizes.all { it > 0L }) partSizes.sum() else -1L
+      appendLog("Estimated bundled archive bytes: ${if (knownTotalBytes > 0L) "$knownTotalBytes (${knownTotalBytes / (1024L * 1024L)} MB)" else "unknown (stream mode)"}")
+
+      if (knownTotalBytes > 0L && !hasEnoughSpace(knownTotalBytes)) {
+        val needMb = ((knownTotalBytes * 2.5) / (1024L * 1024L)).toInt()
+        val haveMb = (freeSpaceBytes() / (1024L * 1024L)).toInt()
+        return@withContext failInstall(
+          "Not enough free storage (need ~${needMb} MB, have ${haveMb} MB).",
+          "Free up storage space and tap 'Install runtime now'.",
+        )
       }
-      val version = assetName
-        .removeSuffix(".tar.xz")
-        .removeSuffix(".tar.gz")
-        .removeSuffix(".tar")
-      installFromArchive(
-        archiveFile = tempArchive,
-        version = version,
+
+      ctx.cacheDir.mkdirs()
+      val outFile = File(ctx.cacheDir, plan.outputArchiveName)
+      tempArchive = outFile
+      if (outFile.exists()) outFile.delete()
+
+      val copyStartMs = System.currentTimeMillis()
+      var copiedBytes = 0L
+      var lastEmitBytes = 0L
+      val copyBuf = ByteArray(64 * 1024)
+
+      FileOutputStream(outFile).use { output ->
+        plan.assetParts.forEachIndexed { idx, partName ->
+          val partLabel = if (plan.isSplit) "Joining part ${idx + 1}/${plan.assetParts.size}: $partName" else "Reading asset: $partName"
+          appendLog("Opening asset rootfs/$partName via assets.open()…")
+          val initProgress = InstallProgress(
+            phase = if (plan.isSplit) "Joining split rootfs (${idx + 1}/${plan.assetParts.size})…" else "Reading bundled rootfs from APK…",
+            bytesExtracted = copiedBytes,
+            totalBytes = if (knownTotalBytes > 0L) knownTotalBytes else copiedBytes + 1L,
+            currentFile = partName,
+            entriesCompleted = 0,
+          )
+          _state.value = RuntimeState.Installing(initProgress)
+          onProgress(initProgress)
+
+          ctx.assets.open("rootfs/$partName").use { input ->
+            while (true) {
+              if (cancelFlag.get()) {
+                val cancelledMsg = "Installation cancelled during asset copy."
+                appendLog(cancelledMsg)
+                _state.value = RuntimeState.Failed(cancelledMsg, "Tap 'Install runtime now' to try again.", canResume = false)
+                return@withContext Result.failure(InterruptedException(cancelledMsg))
+              }
+              val n = input.read(copyBuf)
+              if (n <= 0) break
+              output.write(copyBuf, 0, n)
+              copiedBytes += n
+              if (copiedBytes - lastEmitBytes >= 512L * 1024L) {
+                lastEmitBytes = copiedBytes
+                val elapsedSec = ((System.currentTimeMillis() - copyStartMs) / 1000L).coerceAtLeast(1L)
+                val rate = (copiedBytes / elapsedSec).coerceAtLeast(1L)
+                val totalForUi = if (knownTotalBytes > 0L) knownTotalBytes else copiedBytes + 1L
+                val eta = if (knownTotalBytes > copiedBytes) (knownTotalBytes - copiedBytes) / rate else null
+                val p = InstallProgress(
+                  phase = partLabel,
+                  bytesExtracted = copiedBytes,
+                  totalBytes = totalForUi,
+                  currentFile = partName,
+                  entriesCompleted = 0,
+                  etaSeconds = eta,
+                )
+                _state.value = RuntimeState.Installing(p)
+                onProgress(p)
+              }
+            }
+          }
+          appendLog("Finished reading rootfs/$partName (total copied=${copiedBytes / (1024L * 1024L)} MB)")
+        }
+      }
+
+      val copySec = (System.currentTimeMillis() - copyStartMs) / 1000.0
+      appendLog("Staged archive at ${outFile.absolutePath} (${outFile.length()} bytes) in ${"%.1f".format(Locale.US, copySec)}s")
+
+      installFromArchiveInternal(
+        archiveFile = outFile,
+        version = plan.version,
         expectedSha256 = expectedSha,
         resume = resume,
         onProgress = onProgress,
       )
-    } catch (e: Exception) {
-      Result.failure(e)
+    } catch (t: Throwable) {
+      val detail = formatThrowable(t)
+      appendLog("FATAL in installFromBundledAsset: $detail")
+      failInstall(
+        message = "${t::class.java.simpleName}: ${t.message ?: "unexpected error"}",
+        advice = "Tap 'Copy log' in Runtime Doctor to inspect the full stack trace, then retry.",
+        fullDetail = detail,
+        cause = t,
+      )
     } finally {
-      tempArchive.delete()
+      tempArchive?.let { f ->
+        if (f.exists()) {
+          runCatching { f.delete() }
+          appendLog("Cleaned temp staged archive ${f.name}")
+        }
+      }
+      installingGuard.set(false)
     }
+  }
+
+  private fun failWith(message: String, advice: String): Nothing {
+    saveLastInstallError("$message\n$advice")
+    _state.value = RuntimeState.Failed(message, advice, canResume = false)
+    throw IllegalStateException(message)
+  }
+
+  private fun failInstall(
+    message: String,
+    advice: String,
+    fullDetail: String = message,
+    canResume: Boolean = false,
+    cause: Throwable? = null,
+  ): Result<RuntimeMetadata> {
+    saveLastInstallError(fullDetail)
+    _state.value = RuntimeState.Failed(message, advice, canResume = canResume)
+    return Result.failure(cause ?: IllegalStateException(message))
   }
 
   /**
@@ -203,34 +473,55 @@ class RuntimeInstaller(
     resume: Boolean = false,
     onProgress: (InstallProgress) -> Unit = {},
   ): Result<RuntimeMetadata> = withContext(Dispatchers.IO) {
+    if (!installingGuard.compareAndSet(false, true)) {
+      return@withContext Result.failure(IllegalStateException("Runtime install is already running."))
+    }
+    try {
+      clearLastInstallError()
+      installFromArchiveInternal(archiveFile, version, expectedSha256, resume, onProgress)
+    } finally {
+      installingGuard.set(false)
+    }
+  }
+
+  private fun installFromArchiveInternal(
+    archiveFile: File,
+    version: String,
+    expectedSha256: String,
+    resume: Boolean,
+    onProgress: (InstallProgress) -> Unit,
+  ): Result<RuntimeMetadata> {
     cancelFlag.set(false)
     rootfsParentDir.mkdirs()
 
     if (!archiveFile.exists()) {
-      val msg = "Rootfs archive not found: ${archiveFile.name}"
-      _state.value = RuntimeState.Failed(msg, "Re-download or rebuild with scripts/build-rootfs.sh.", canResume = false)
-      return@withContext Result.failure(IllegalStateException(msg))
+      val msg = "Rootfs archive not found: ${archiveFile.absolutePath}"
+      appendLog("ERROR: $msg")
+      return failInstall(msg, "Re-download or rebuild with scripts/build-rootfs.sh.")
     }
 
     val archiveSize = archiveFile.length()
+    appendLog("Archive ready: ${archiveFile.name} (${archiveSize} bytes / ${archiveSize / (1024L * 1024L)} MB)")
     if (!hasEnoughSpace(archiveSize)) {
-      val needMb = ((archiveSize * 2.5) / (1024 * 1024)).toInt()
-      val haveMb = (freeSpaceBytes() / (1024 * 1024)).toInt()
+      val needMb = ((archiveSize * 2.5) / (1024L * 1024L)).toInt()
+      val haveMb = (freeSpaceBytes() / (1024L * 1024L)).toInt()
       val msg = "Not enough free storage (need ~${needMb} MB, have ${haveMb} MB)."
-      _state.value = RuntimeState.Failed(msg, "Free up storage space and tap Retry.", canResume = false)
-      return@withContext Result.failure(IllegalStateException(msg))
+      appendLog("ERROR: $msg")
+      return failInstall(msg, "Free up storage space and tap 'Install runtime now'.")
     }
 
     // Verify SHA-256 before extraction
     val verifyProgress = InstallProgress("Verifying SHA-256 checksum…", 0L, archiveSize, archiveFile.name, 0)
     _state.value = RuntimeState.Installing(verifyProgress)
     onProgress(verifyProgress)
+    appendLog("Computing SHA-256 of ${archiveFile.name}…")
 
     val actualSha = computeSha256(archiveFile)
+    appendLog("Computed SHA-256: $actualSha")
     if (expectedSha256.isNotBlank() && !actualSha.equals(expectedSha256, ignoreCase = true)) {
       val msg = "SHA-256 mismatch! Expected ${expectedSha256.take(12)}…, got ${actualSha.take(12)}…."
-      _state.value = RuntimeState.Failed(msg, "Archive may be corrupted or tampered with. Do not install.", canResume = false)
-      return@withContext Result.failure(SecurityException(msg))
+      appendLog("ERROR: $msg (expected=$expectedSha256 actual=$actualSha)")
+      return failInstall(msg, "Archive may be corrupted or tampered with. Rebuild the APK.", canResume = false, cause = SecurityException(msg))
     }
 
     val tmpDir = File(rootfsParentDir, ".tmp-$version")
@@ -244,9 +535,12 @@ class RuntimeInstaller(
       0
     }
     tmpDir.mkdirs()
+    appendLog("Extracting into ${tmpDir.absolutePath} (skipFirstEntries=$skipEntries)…")
 
     val startMs = System.currentTimeMillis()
-    try {
+    var lastLogEntries = 0
+    var lastUiEmitMs = 0L
+    return try {
       val extractedCount = extractTarSafely(
         archiveStream = openCompressedStream(archiveFile),
         targetRoot = tmpDir,
@@ -256,25 +550,37 @@ class RuntimeInstaller(
           if (entryIdx % 25 == 0) {
             saveCheckpoint(version, entryIdx, bytesSoFar)
           }
-          val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(1L)
-          val rate = (bytesSoFar / elapsedSec).coerceAtLeast(1L)
-          val estTotal = (archiveSize * 3L).coerceAtLeast(bytesSoFar + 1L)
-          val eta = ((estTotal - bytesSoFar) / rate).coerceAtLeast(0L)
-          val p = InstallProgress("Extracting Debian runtime…", bytesSoFar, estTotal, entryName, entryIdx, eta, resumable = true)
-          _state.value = RuntimeState.Installing(p)
-          onProgress(p)
+          if (entryIdx - lastLogEntries >= 2000) {
+            lastLogEntries = entryIdx
+            appendLog("Extracted $entryIdx entries (${bytesSoFar / (1024L * 1024L)} MB) — latest: $entryName")
+          }
+          val now = System.currentTimeMillis()
+          if (now - lastUiEmitMs >= 120L || entryIdx <= 3) {
+            lastUiEmitMs = now
+            val elapsedSec = ((now - startMs) / 1000L).coerceAtLeast(1L)
+            val rate = (bytesSoFar / elapsedSec).coerceAtLeast(1L)
+            val estTotal = (archiveSize * 3L).coerceAtLeast(bytesSoFar + 1L)
+            val eta = ((estTotal - bytesSoFar) / rate).coerceAtLeast(0L)
+            val p = InstallProgress("Extracting Debian runtime…", bytesSoFar, estTotal, entryName, entryIdx, eta, resumable = true)
+            _state.value = RuntimeState.Installing(p)
+            onProgress(p)
+          }
         },
       )
 
       if (cancelFlag.get()) {
         saveCheckpoint(version, extractedCount, 0L)
+        appendLog("Extraction paused at entry $extractedCount")
         _state.value = RuntimeState.Failed(
-          "Installation paused.",
-          "Tap Resume to continue extracting where it left off.",
+          "Installation paused at entry $extractedCount.",
+          "Tap 'Install runtime now' or Resume to continue.",
           canResume = true,
         )
-        return@withContext Result.failure(InterruptedException("Cancelled by user"))
+        return Result.failure(InterruptedException("Cancelled by user"))
       }
+
+      val extractSec = (System.currentTimeMillis() - startMs) / 1000.0
+      appendLog("Extraction finished: $extractedCount entries in ${"%.1f".format(Locale.US, extractSec)}s")
 
       // Preserve user data on upgrade before atomic swap
       if (debianDir.exists()) {
@@ -302,6 +608,7 @@ class RuntimeInstaller(
       }
 
       checkpointFile.delete()
+      clearLastInstallError()
       val meta = RuntimeMetadata(
         rootfsVersion = version,
         sha256 = actualSha,
@@ -309,23 +616,30 @@ class RuntimeInstaller(
       )
       saveMetadata(meta)
       _state.value = RuntimeState.Installed(meta)
+      appendLog("=== Runtime install SUCCEEDED (version=$version, binExists=${File(debianDir, "bin").exists()}) ===")
       Result.success(meta)
     } catch (se: SecurityException) {
       tmpDir.deleteRecursively()
       checkpointFile.delete()
-      _state.value = RuntimeState.Failed(
-        "Security error: ${se.message}",
-        "Archive rejected because it attempted to escape the rootfs folder.",
+      val detail = formatThrowable(se)
+      appendLog("SECURITY ERROR during extraction: $detail")
+      failInstall(
+        message = "Security error: ${se.message}",
+        advice = "Archive rejected because it attempted to escape the rootfs folder.",
+        fullDetail = detail,
         canResume = false,
+        cause = se,
       )
-      Result.failure(se)
-    } catch (e: Exception) {
-      _state.value = RuntimeState.Failed(
-        "Extraction failed: ${e.message ?: "unknown error"}",
-        "Check free storage and tap Resume or Repair.",
+    } catch (t: Throwable) {
+      val detail = formatThrowable(t)
+      appendLog("ERROR during extraction: $detail")
+      failInstall(
+        message = "Extraction failed: ${t::class.java.simpleName}: ${t.message ?: "unknown error"}",
+        advice = "Check free storage, tap 'Copy log' for details, and retry.",
+        fullDetail = detail,
         canResume = tmpDir.exists(),
+        cause = t,
       )
-      Result.failure(e)
     }
   }
 
@@ -333,8 +647,10 @@ class RuntimeInstaller(
    * Resets the entire runtime (requires typed confirmation in UI).
    */
   suspend fun resetRuntime(deleteUserData: Boolean = false) = withContext(Dispatchers.IO) {
+    appendLog("Resetting runtime (deleteUserData=$deleteUserData)…")
     checkpointFile.delete()
     metadataFile.delete()
+    clearLastInstallError()
     rootfsParentDir.listFiles()?.forEach { child ->
       if (deleteUserData || child.name != "debian") {
         child.deleteRecursively()
@@ -347,6 +663,7 @@ class RuntimeInstaller(
       }
     }
     _state.value = computeInitialState()
+    appendLog("Runtime reset complete. State=${_state.value::class.java.simpleName}")
   }
 
   private fun saveCheckpoint(version: String, entries: Int, bytes: Long) {
@@ -362,16 +679,40 @@ class RuntimeInstaller(
   }
 
   private fun openCompressedStream(file: File): InputStream {
-    val bis = BufferedInputStream(file.inputStream())
-    val name = file.name.lowercase()
+    val bis = BufferedInputStream(file.inputStream(), 64 * 1024)
+    val name = file.name.lowercase(Locale.US)
     return when {
-      name.endsWith(".tar.xz") || name.endsWith(".txz") -> XZCompressorInputStream(bis)
-      name.endsWith(".tar.gz") || name.endsWith(".tgz") -> GzipCompressorInputStream(bis)
-      else -> bis
+      name.endsWith(".tar.xz") || name.endsWith(".txz") -> {
+        appendLog("Opening XZCompressorInputStream for ${file.name}")
+        XZCompressorInputStream(bis)
+      }
+      name.endsWith(".tar.gz") || name.endsWith(".tgz") -> {
+        appendLog("Opening GzipCompressorInputStream for ${file.name}")
+        GzipCompressorInputStream(bis)
+      }
+      else -> {
+        appendLog("Opening raw TAR stream for ${file.name}")
+        bis
+      }
     }
   }
 
   companion object {
+    private const val MAX_MEMORY_LOG_LINES = 250
+    private const val MAX_LOG_FILE_BYTES = 1024L * 1024L
+
+    private fun stripArchiveExtensions(name: String): String = name
+      .removeSuffix(".tar.xz")
+      .removeSuffix(".txz")
+      .removeSuffix(".tar.gz")
+      .removeSuffix(".tgz")
+      .removeSuffix(".tar")
+
+    private fun formatThrowable(t: Throwable): String {
+      val topStack = t.stackTrace.take(8).joinToString("\n  at ")
+      return "${t::class.java.name}: ${t.message ?: "(no message)"}\n  at $topStack"
+    }
+
     fun computeSha256(file: File): String {
       val md = MessageDigest.getInstance("SHA-256")
       file.inputStream().use { input ->
@@ -387,6 +728,8 @@ class RuntimeInstaller(
 
     /**
      * Validates that a tar/zip entry name cannot escape targetRoot (T02).
+     * Uses lexical path normalization so Debian merged-/usr absolute symlinks (e.g. bin -> /usr/bin)
+     * never falsely resolve against the Android host filesystem.
      */
     fun resolveSafeTarTarget(targetRoot: File, entryName: String): File {
       val normalized = entryName.replace('\\', '/')
@@ -398,30 +741,32 @@ class RuntimeInstaller(
         throw SecurityException("Parent traversal rejected: $entryName")
       }
       val cleaned = segments.filter { it.isNotEmpty() && it != "." }.joinToString("/")
-      val canonicalRoot = targetRoot.canonicalFile
-      val target = File(canonicalRoot, cleaned).canonicalFile
-      if (cleaned.isNotEmpty() && target != canonicalRoot && !target.path.startsWith(canonicalRoot.path + File.separator)) {
+      val rootPath = targetRoot.toPath().toAbsolutePath().normalize()
+      val targetPath = if (cleaned.isEmpty()) rootPath else rootPath.resolve(cleaned).normalize()
+      if (targetPath != rootPath && !targetPath.startsWith(rootPath)) {
         throw SecurityException("Entry escapes target root: $entryName")
       }
-      return target
+      return targetPath.toFile()
     }
 
     /**
      * Validates that a symlink target stays within targetRoot (or relative without escaping root) (T02).
+     * Uses lexical path normalization to avoid host-filesystem symlink resolution false positives.
      */
     fun validateSymlinkTarget(targetRoot: File, linkFile: File, linkTarget: String) {
       if (linkTarget.contains("\u0000")) throw SecurityException("Null in symlink target")
       if (linkTarget.startsWith("/")) {
-        // Inside a rootfs, absolute symlinks like /usr/bin/python3 -> python3.13 are valid if kept inside rootfs;
-        // ensure they never contain traversal escaping /.
+        // Inside a rootfs, absolute symlinks like /usr/bin/python3 -> python3.13 or /bin -> /usr/bin
+        // are valid as long as they do not contain parent traversal segments.
         if (linkTarget.split('/').any { it == ".." }) {
           throw SecurityException("Symlink traversal rejected: $linkTarget")
         }
         return
       }
-      val canonicalRoot = targetRoot.canonicalFile
-      val resolved = File(linkFile.parentFile ?: canonicalRoot, linkTarget).canonicalFile
-      if (resolved != canonicalRoot && !resolved.path.startsWith(canonicalRoot.path + File.separator)) {
+      val rootPath = targetRoot.toPath().toAbsolutePath().normalize()
+      val parentPath = (linkFile.parentFile?.toPath() ?: rootPath).toAbsolutePath().normalize()
+      val resolvedPath = parentPath.resolve(linkTarget).normalize()
+      if (resolvedPath != rootPath && !resolvedPath.startsWith(rootPath)) {
         throw SecurityException("Relative symlink escapes rootfs: ${linkFile.name} -> $linkTarget")
       }
     }
@@ -451,8 +796,10 @@ class RuntimeInstaller(
             continue
           }
 
-          val rawName = entry.name.trimStart('.').trimStart('/').let {
-            if (entry.name.startsWith("./")) entry.name.removePrefix("./") else entry.name
+          val rawName = when {
+            entry.name.startsWith("./") -> entry.name.removePrefix("./")
+            entry.name.startsWith("/") -> entry.name.trimStart('/')
+            else -> entry.name
           }
           if (rawName.isEmpty() || rawName == ".") {
             entry = tis.nextEntry
@@ -467,13 +814,13 @@ class RuntimeInstaller(
             entry.isSymbolicLink -> {
               validateSymlinkTarget(targetRoot, outFile, entry.linkName)
               outFile.parentFile?.mkdirs()
-              if (outFile.exists()) outFile.delete()
+              if (outFile.exists() || isSymlink(outFile)) outFile.delete()
               createSymlinkSafe(entry.linkName, outFile)
             }
             entry.isLink -> {
               val linkSrc = resolveSafeTarTarget(targetRoot, entry.linkName.removePrefix("./"))
               outFile.parentFile?.mkdirs()
-              if (outFile.exists()) outFile.delete()
+              if (outFile.exists() || isSymlink(outFile)) outFile.delete()
               if (linkSrc.exists() && linkSrc.isFile) {
                 linkSrc.copyTo(outFile, overwrite = true)
                 applyModeQuiet(outFile, entry.mode)
@@ -483,6 +830,7 @@ class RuntimeInstaller(
             }
             else -> {
               outFile.parentFile?.mkdirs()
+              if (isSymlink(outFile)) outFile.delete()
               outFile.outputStream().use { out ->
                 val buf = ByteArray(32 * 1024)
                 while (true) {
@@ -501,6 +849,10 @@ class RuntimeInstaller(
       }
       return count
     }
+
+    private fun isSymlink(file: File): Boolean = runCatching {
+      java.nio.file.Files.isSymbolicLink(file.toPath())
+    }.getOrDefault(false)
 
     private fun createSymlinkSafe(target: String, linkFile: File) {
       try {

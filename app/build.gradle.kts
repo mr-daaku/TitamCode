@@ -32,7 +32,7 @@ android {
     applicationId = "com.aistudio.titancode.k7m2vx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 9
+    versionCode = 10
     versionName = titanVersion
 
     buildConfigField("String", "TITAN_VERSION", "\"$titanVersion\"")
@@ -89,6 +89,13 @@ android {
     jniLibs {
       useLegacyPackaging = true
     }
+  }
+  androidResources {
+    noCompress += listOf(
+      "xz", "gz", "tar",
+      "part-aa", "part-ab", "part-ac", "part-ad", "part-ae",
+      "part-af", "part-ag", "part-ah", "part-ai", "part-aj",
+    )
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
